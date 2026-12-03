@@ -23,4 +23,5 @@ pub const ApiKeyProvider = Client.ApiKeyProvider;
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("auth/jwt.zig");
 }

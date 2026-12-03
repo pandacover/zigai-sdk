@@ -7,8 +7,8 @@
 //! 2. `SignIn.init` builds the authorize URL. The first time, `client_id` is
 //!    `dynamic_agent_client` and OpenAI issues the app its own `oaiapp_` id.
 //! 3. Open `sign_in.url` in a browser, then `server.wait` for the redirect.
-//! 4. `sign_in.exchange` trades the code for tokens and checks the
-//!    `chatgpt.tokens.use.direct` scope.
+//! 4. `sign_in.exchange` trades the code for tokens, verifies the ID token
+//!    against OpenAI's JWKS, and checks the `chatgpt.tokens.use.direct` scope.
 //! 5. Save the credentials (the issued client id included) and wrap them in
 //!    a `Session`, which plugs into `Client` as an `api_key_provider` and
 //!    refreshes the access token when it is about to expire.
@@ -19,10 +19,12 @@
 //! own through `dynamic_agent_client`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const transport_mod = @import("../transport.zig");
 const Client = @import("../Client.zig");
+pub const jwt = @import("jwt.zig");
 
 pub const auth_base_url = "https://auth.openai.com";
 pub const authorize_endpoint = auth_base_url ++ "/api/accounts/authorize";
@@ -59,8 +61,16 @@ pub const Error = error{
     InvalidClient,
     /// The token endpoint failed in another way.
     TokenRequestFailed,
-    /// The token or ID token response was malformed or failed validation.
+    /// The token response was malformed, or the ID token failed
+    /// verification (signature, issuer, audience, expiry or nonce).
     InvalidTokenResponse,
+    /// The ID token belongs to a different account than expected.
+    AccountMismatch,
+    /// OpenAI's signing keys could not be downloaded.
+    KeyFetchFailed,
+    /// Refreshed credentials could not be saved. The new token still works,
+    /// but the rotated refresh token exists only in memory.
+    CredentialsNotSaved,
     /// The grant lacks `chatgpt.tokens.use.direct`, so plan usage is off.
     PlanUsageNotGranted,
     /// No connection to the auth server.
@@ -173,11 +183,12 @@ pub fn hasScope(scopes: []const u8, scope: []const u8) bool {
 
 /// A signed-in account. Owns its strings; call `deinit`.
 ///
-/// Persist it with `toJson` and `fromJson`. Store one file per issued client
-/// id and account, write it atomically, use 0600 permissions on Unix, and
-/// never log or commit it.
+/// Persist it with `save` and `load` (or `toJson` and `fromJson`). Store one
+/// file per issued client id and account, write it atomically, use 0600
+/// permissions on Unix, and never log or commit it.
 pub const Credentials = struct {
-    /// The issued `oaiapp_` client id. Reuse it for every later sign-in.
+    /// The issued `oaiapp_` client id. Reuse it for every later sign-in,
+    /// even after the tokens are cleared.
     client_id: []const u8,
     access_token: []const u8,
     refresh_token: ?[]const u8 = null,
@@ -186,15 +197,16 @@ pub const Credentials = struct {
     scope: []const u8,
     /// Unix seconds when `access_token` expires.
     expires_at: i64,
-    /// Validated `sub` of the ID token: the account identity.
+    /// Verified `sub` of the ID token: the account identity.
     subject: ?[]const u8 = null,
     email: ?[]const u8 = null,
 
+    /// Frees all strings, zeroing the tokens first.
     pub fn deinit(self: *Credentials, gpa: Allocator) void {
         gpa.free(self.client_id);
-        gpa.free(self.access_token);
-        if (self.refresh_token) |s| gpa.free(s);
-        if (self.id_token) |s| gpa.free(s);
+        freeSecret(gpa, self.access_token);
+        if (self.refresh_token) |s| freeSecret(gpa, s);
+        if (self.id_token) |s| freeSecret(gpa, s);
         gpa.free(self.scope);
         if (self.subject) |s| gpa.free(s);
         if (self.email) |s| gpa.free(s);
@@ -224,23 +236,18 @@ pub const Credentials = struct {
     /// the owner on Unix (0600).
     pub fn save(self: *const Credentials, gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8) !void {
         const json = try self.toJson(gpa);
-        defer {
-            std.crypto.secureZero(u8, json);
-            gpa.free(json);
-        }
+        defer freeSecret(gpa, json);
         var af = try dir.createFileAtomic(io, sub_path, .{ .permissions = private_file, .replace = true });
         defer af.deinit(io);
         try af.file.writeStreamingAll(io, json);
         try af.replace(io);
     }
 
-    /// Reads credentials written by `save`.
+    /// Reads credentials written by `save`. Returns `error.FileNotFound`
+    /// when there are none, and `error.InvalidCredentials` for a bad file.
     pub fn load(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8) !Credentials {
         const json = try dir.readFileAlloc(io, sub_path, gpa, .limited(1024 * 1024));
-        defer {
-            std.crypto.secureZero(u8, json);
-            gpa.free(json);
-        }
+        defer freeSecret(gpa, json);
         return fromJson(gpa, json);
     }
 
@@ -250,13 +257,13 @@ pub const Credentials = struct {
         out.client_id = try gpa.dupe(u8, c.client_id);
         errdefer gpa.free(out.client_id);
         out.access_token = try gpa.dupe(u8, c.access_token);
-        errdefer gpa.free(out.access_token);
+        errdefer freeSecret(gpa, out.access_token);
         out.scope = try gpa.dupe(u8, c.scope);
         errdefer gpa.free(out.scope);
         out.refresh_token = try dupeOpt(gpa, c.refresh_token);
-        errdefer if (out.refresh_token) |s| gpa.free(s);
+        errdefer if (out.refresh_token) |s| freeSecret(gpa, s);
         out.id_token = try dupeOpt(gpa, c.id_token);
-        errdefer if (out.id_token) |s| gpa.free(s);
+        errdefer if (out.id_token) |s| freeSecret(gpa, s);
         out.subject = try dupeOpt(gpa, c.subject);
         errdefer if (out.subject) |s| gpa.free(s);
         out.email = try dupeOpt(gpa, c.email);
@@ -264,30 +271,33 @@ pub const Credentials = struct {
     }
 };
 
-const private_file: Io.File.Permissions = if (@hasDecl(Io.File.Permissions, "fromMode"))
-    .fromMode(0o600)
-else
-    .default_file;
+/// 0600 on POSIX. A target without `fromMode` fails to compile rather than
+/// silently writing a world-readable file. Windows and WASI have no mode bits.
+const private_file: Io.File.Permissions = switch (builtin.os.tag) {
+    .windows, .wasi => .default_file,
+    else => .fromMode(0o600),
+};
 
 fn dupeOpt(gpa: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
     return if (s) |v| try gpa.dupe(u8, v) else null;
 }
 
-fn replace(gpa: Allocator, field: anytype, value: []const u8) Allocator.Error!void {
-    const copy = try gpa.dupe(u8, value);
-    switch (@TypeOf(field)) {
-        *[]const u8 => gpa.free(field.*),
-        *?[]const u8 => if (field.*) |old| gpa.free(old),
-        else => @compileError("unsupported field"),
-    }
-    field.* = copy;
+fn freeSecret(gpa: Allocator, s: []const u8) void {
+    std.crypto.secureZero(u8, @constCast(s));
+    gpa.free(s);
+}
+
+/// Seconds a token response says the access token lives, clamped to
+/// 0 to 1 day so a bad value cannot overflow or produce a stale expiry.
+fn lifetime(expires_in: ?i64) i64 {
+    return std.math.clamp(expires_in orelse 3600, 0, 24 * 60 * 60);
 }
 
 // Sign-in
 
 pub const SignInOptions = struct {
-    /// The saved issued client id. Null for the first sign-in, which
-    /// registers the app through `dynamic_agent_client`.
+    /// The saved issued client id. Null only for the very first sign-in on
+    /// this host, which registers the app through `dynamic_agent_client`.
     client_id: ?[]const u8 = null,
     /// Your app's name. Sent only when registering.
     app_name: ?[]const u8 = null,
@@ -314,7 +324,7 @@ pub const Callback = struct {
     scope: ?[]const u8,
 
     pub fn deinit(self: *Callback, gpa: Allocator) void {
-        gpa.free(self.code);
+        freeSecret(gpa, self.code);
         gpa.free(self.client_id);
         if (self.scope) |s| gpa.free(s);
         self.* = undefined;
@@ -387,7 +397,9 @@ pub const SignIn = struct {
         const gpa = self.gpa;
         const state = try queryParam(gpa, query, "state");
         defer if (state) |s| gpa.free(s);
-        if (state == null or !std.mem.eql(u8, state.?, &self.state)) return error.StateMismatch;
+        const st = state orelse return error.StateMismatch;
+        if (st.len != self.state.len or !std.crypto.timing_safe.eql(RandomToken, st[0..self.state.len].*, self.state))
+            return error.StateMismatch;
 
         if (try queryParam(gpa, query, "error")) |err| {
             defer gpa.free(err);
@@ -395,7 +407,7 @@ pub const SignIn = struct {
         }
 
         const code = (try queryParam(gpa, query, "code")) orelse return error.InvalidCallback;
-        errdefer gpa.free(code);
+        errdefer freeSecret(gpa, code);
         if (code.len == 0) return error.InvalidCallback;
         const scope = try queryParam(gpa, query, "scope");
         errdefer if (scope) |sc| gpa.free(sc);
@@ -420,9 +432,13 @@ pub const SignIn = struct {
         return .{ .code = code, .client_id = client_id, .scope = scope };
     }
 
-    /// Exchanges the code for tokens. Returns `error.PlanUsageNotGranted`
-    /// when the grant lacks `chatgpt.tokens.use.direct`; pass
-    /// `.require_plan_scope = false` to keep such an identity-only sign-in.
+    /// Exchanges the code for tokens and verifies the ID token (signature
+    /// against OpenAI's JWKS, `iss`, `aud`, `exp`, `nonce`).
+    ///
+    /// Returns `error.PlanUsageNotGranted` when the grant lacks
+    /// `chatgpt.tokens.use.direct`; pass `.require_plan_scope = false` to
+    /// keep such an identity-only sign-in. When reauthorizing, pass the saved
+    /// `subject` as `.expected_subject` so a different account is refused.
     pub fn exchange(self: *const SignIn, io: Io, t: transport_mod.Transport, callback: *const Callback, options: ExchangeOptions) Error!Credentials {
         const gpa = self.gpa;
         const body = try encodeParams(gpa, &.{
@@ -433,15 +449,23 @@ pub const SignIn = struct {
             .{ "redirect_uri", self.redirect_uri },
             .{ "resource", resource },
         });
-        defer gpa.free(body);
+        defer freeSecret(gpa, body);
 
         var parsed = try tokenRequest(gpa, t, options.token_url, body);
         defer parsed.deinit();
         const tok = parsed.value;
         const id_token = tok.id_token orelse return error.InvalidTokenResponse;
 
+        var own_keys: jwt.KeyCache = .init(gpa, t, options.jwks_url);
+        defer own_keys.deinit();
+        const keys = options.keys orelse &own_keys;
+
         const now = Io.Timestamp.now(io, .real).toSeconds();
-        var claims = try validateIdToken(gpa, id_token, callback.client_id, &self.nonce, now);
+        var claims = try verifyIdToken(gpa, io, keys, id_token, .{
+            .client_id = callback.client_id,
+            .nonce = &self.nonce,
+            .subject = options.expected_subject,
+        }, now);
         defer claims.deinit();
 
         const scope = tok.scope orelse callback.scope orelse "";
@@ -453,7 +477,7 @@ pub const SignIn = struct {
             .refresh_token = tok.refresh_token,
             .id_token = id_token,
             .scope = scope,
-            .expires_at = now + (tok.expires_in orelse 3600),
+            .expires_at = now + lifetime(tok.expires_in),
             .subject = claims.value.sub,
             .email = claims.value.email,
         });
@@ -462,7 +486,13 @@ pub const SignIn = struct {
 
 pub const ExchangeOptions = struct {
     token_url: []const u8 = token_endpoint,
+    jwks_url: []const u8 = jwt.openai_jwks_url,
+    /// A shared key cache. Null fetches the key set for this exchange.
+    keys: ?*jwt.KeyCache = null,
     require_plan_scope: bool = true,
+    /// When reauthorizing, the saved account's `subject`. A token for any
+    /// other account fails with `error.AccountMismatch`.
+    expected_subject: ?[]const u8 = null,
 };
 
 const TokenResponse = struct {
@@ -495,7 +525,7 @@ fn tokenRequest(gpa: Allocator, t: transport_mod.Transport, url: []const u8, bod
         error.ReadFailed => return error.ApiConnection,
         error.StreamTooLong => return error.InvalidTokenResponse,
     };
-    defer gpa.free(bytes);
+    defer freeSecret(gpa, bytes);
 
     if (res.status < 200 or res.status >= 300) {
         const p = std.json.parseFromSlice(OAuthError, gpa, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -529,6 +559,15 @@ fn oauthError(code: []const u8) Error {
     return error.TokenRequestFailed;
 }
 
+/// Errors after which the credentials can never work again without a new
+/// sign-in or a configuration fix. Anything else is worth retrying later.
+pub fn isTerminal(err: Error) bool {
+    return switch (err) {
+        error.ReauthRequired, error.InvalidClient, error.AccountMismatch => true,
+        else => false,
+    };
+}
+
 // ID token
 
 pub const IdClaims = struct {
@@ -540,13 +579,53 @@ pub const IdClaims = struct {
     email: ?[]const u8 = null,
 };
 
-/// Decodes the ID token and checks `iss`, `aud`, `exp` and `nonce`.
-///
-/// The signature is not checked. The token comes straight from the token
-/// endpoint over TLS, which OpenID Connect Core 3.1.3.7 allows in place of
-/// a signature check. Verify against OpenAI's JWKS yourself if the token
-/// is ever passed through a less trusted channel.
-pub fn validateIdToken(gpa: Allocator, id_token: []const u8, client_id: []const u8, nonce: ?[]const u8, now: i64) Error!std.json.Parsed(IdClaims) {
+pub const IdTokenExpect = struct {
+    /// Must appear in `aud`.
+    client_id: []const u8,
+    /// Must equal the `nonce` claim. Null for tokens from a refresh.
+    nonce: ?[]const u8 = null,
+    /// When set, `sub` must equal it, else `error.AccountMismatch`.
+    subject: ?[]const u8 = null,
+};
+
+/// Fully verifies an ID token: RS256 signature against `keys`, then `iss`,
+/// `aud`, `exp`, `nonce` and optionally `sub`. Caller must `deinit` the result.
+pub fn verifyIdToken(gpa: Allocator, io: Io, keys: *jwt.KeyCache, id_token: []const u8, expect: IdTokenExpect, now: i64) Error!std.json.Parsed(IdClaims) {
+    keys.verify(io, id_token) catch |err| switch (err) {
+        error.InvalidToken, error.UnknownKey => return error.InvalidTokenResponse,
+        error.KeyFetchFailed => return error.KeyFetchFailed,
+        error.ApiConnection => return error.ApiConnection,
+        error.InvalidUrl => return error.InvalidUrl,
+        error.CertificateBundleLoadFailure => return error.CertificateBundleLoadFailure,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+    };
+    const parsed = try decodeClaimsUnverified(gpa, id_token);
+    errdefer parsed.deinit();
+    const c = parsed.value;
+
+    if (!std.mem.eql(u8, c.iss, issuer)) return error.InvalidTokenResponse;
+    if (c.exp <= now) return error.InvalidTokenResponse;
+    if (expect.nonce) |n| {
+        if (c.nonce == null or !std.mem.eql(u8, c.nonce.?, n)) return error.InvalidTokenResponse;
+    }
+    const aud_ok = switch (c.aud) {
+        .string => |s| std.mem.eql(u8, s, expect.client_id),
+        .array => |a| for (a.items) |item| {
+            if (item == .string and std.mem.eql(u8, item.string, expect.client_id)) break true;
+        } else false,
+        else => false,
+    };
+    if (!aud_ok) return error.InvalidTokenResponse;
+    if (expect.subject) |s| {
+        if (!std.mem.eql(u8, c.sub, s)) return error.AccountMismatch;
+    }
+    return parsed;
+}
+
+/// Decodes the payload only. Never use the result without the signature
+/// check in `verifyIdToken`.
+fn decodeClaimsUnverified(gpa: Allocator, id_token: []const u8) Error!std.json.Parsed(IdClaims) {
     var parts = std.mem.splitScalar(u8, id_token, '.');
     _ = parts.next();
     const payload_b64 = parts.next() orelse return error.InvalidTokenResponse;
@@ -559,42 +638,31 @@ pub fn validateIdToken(gpa: Allocator, id_token: []const u8, client_id: []const 
     defer gpa.free(payload);
     dec.decode(payload, trimmed) catch return error.InvalidTokenResponse;
 
-    const parsed = std.json.parseFromSlice(IdClaims, gpa, payload, .{
+    return std.json.parseFromSlice(IdClaims, gpa, payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTokenResponse,
     };
-    errdefer parsed.deinit();
-    const c = parsed.value;
-
-    if (!std.mem.eql(u8, c.iss, issuer)) return error.InvalidTokenResponse;
-    if (c.exp <= now) return error.InvalidTokenResponse;
-    if (nonce) |n| {
-        if (c.nonce == null or !std.mem.eql(u8, c.nonce.?, n)) return error.InvalidTokenResponse;
-    }
-    const aud_ok = switch (c.aud) {
-        .string => |s| std.mem.eql(u8, s, client_id),
-        .array => |a| for (a.items) |item| {
-            if (item == .string and std.mem.eql(u8, item.string, client_id)) break true;
-        } else false,
-        else => false,
-    };
-    if (!aud_ok) return error.InvalidTokenResponse;
-    return parsed;
 }
 
 // Refresh
 
 pub const RefreshOptions = struct {
     token_url: []const u8 = token_endpoint,
+    jwks_url: []const u8 = jwt.openai_jwks_url,
+    /// A shared key cache, used when the refresh returns a new ID token.
+    keys: ?*jwt.KeyCache = null,
 };
 
 /// Refreshes `creds` in place. Replaces the access token, expiry, scope and
-/// the rotated refresh token together. On `error.ReauthRequired` the tokens
-/// are dead: sign in again with `creds.client_id`. Other errors (network,
-/// 5xx) leave `creds` untouched and usable for a later retry.
+/// the rotated refresh token together. A new ID token is verified and must
+/// belong to the same account (`error.AccountMismatch` otherwise).
+///
+/// On an `isTerminal` error the tokens are dead: sign in again with
+/// `creds.client_id`. Other errors (network, 5xx) leave `creds` untouched
+/// and usable for a later retry.
 pub fn refresh(gpa: Allocator, io: Io, t: transport_mod.Transport, creds: *Credentials, options: RefreshOptions) Error!void {
     const refresh_token = creds.refresh_token orelse return error.ReauthRequired;
     // Scope is left out so the existing grant is kept.
@@ -604,12 +672,22 @@ pub fn refresh(gpa: Allocator, io: Io, t: transport_mod.Transport, creds: *Crede
         .{ "refresh_token", refresh_token },
         .{ "resource", resource },
     });
-    defer gpa.free(body);
+    defer freeSecret(gpa, body);
 
     var parsed = try tokenRequest(gpa, t, options.token_url, body);
     defer parsed.deinit();
     const tok = parsed.value;
     const now = Io.Timestamp.now(io, .real).toSeconds();
+
+    if (tok.id_token) |idt| {
+        var own_keys: jwt.KeyCache = .init(gpa, t, options.jwks_url);
+        defer own_keys.deinit();
+        var claims = try verifyIdToken(gpa, io, options.keys orelse &own_keys, idt, .{
+            .client_id = creds.client_id,
+            .subject = creds.subject,
+        }, now);
+        claims.deinit();
+    }
 
     // Copy everything first so a failed allocation leaves `creds` intact.
     const next = try Credentials.dupe(gpa, .{
@@ -618,7 +696,7 @@ pub fn refresh(gpa: Allocator, io: Io, t: transport_mod.Transport, creds: *Crede
         .refresh_token = tok.refresh_token orelse creds.refresh_token,
         .id_token = tok.id_token orelse creds.id_token,
         .scope = tok.scope orelse creds.scope,
-        .expires_at = now + (tok.expires_in orelse 3600),
+        .expires_at = now + lifetime(tok.expires_in),
         .subject = creds.subject,
         .email = creds.email,
     });
@@ -629,7 +707,18 @@ pub fn refresh(gpa: Allocator, io: Io, t: transport_mod.Transport, creds: *Crede
 // Session
 
 /// Keeps credentials fresh and hands out access tokens. Use
-/// `apiKeyProvider` to plug it into `Client`. Thread safe.
+/// `apiKeyProvider` to plug it into `Client`.
+///
+/// Thread safe: one lock serializes refreshes. With `.store`, refreshes are
+/// also serialized across processes by a lock file, and the saved file is
+/// re-read first so a token another process already rotated is adopted
+/// instead of being reused (which OpenAI rejects).
+///
+/// Failure handling:
+/// - Network or server errors during a refresh keep the current token while
+///   it is still valid, and back off before trying again.
+/// - Terminal errors (`isTerminal`) are latched: no more token requests are
+///   made until `replaceCredentials` is called after a new sign-in.
 pub const Session = struct {
     gpa: Allocator,
     io: Io,
@@ -637,30 +726,50 @@ pub const Session = struct {
     std_transport: ?*transport_mod.StdTransport,
     mutex: Io.Mutex = .init,
     creds: Credentials,
+    keys: jwt.KeyCache,
     token_url: []const u8,
-    /// Refresh this many seconds before the access token expires.
     refresh_margin_s: i64,
+    store: ?Store,
     on_update: ?Listener,
-    /// Why the last `accessToken` call failed, since the provider callback
-    /// can only report `error.ApiKeyUnavailable`.
-    last_error: ?Error = null,
+    /// Set by a terminal error; cleared by `replaceCredentials`.
+    dead: ?Error = null,
+    last_err: ?Error = null,
+    /// Unix seconds before which no refresh is attempted after a failure.
+    retry_at: i64 = 0,
+    backoff_s: i64 = 0,
 
-    /// Called with the new credentials after every refresh so the app can
-    /// save the rotated refresh token.
+    /// Where to save credentials. The session writes the file atomically
+    /// after each refresh and locks `<sub_path>.lock` while refreshing.
+    pub const Store = struct {
+        dir: Io.Dir,
+        sub_path: []const u8,
+    };
+
+    /// Called after every refresh, with the session lock held. It must not
+    /// call back into the session. A returned error is reported by
+    /// `lastError` as `error.CredentialsNotSaved`; the new token is still used.
     pub const Listener = struct {
         ctx: ?*anyopaque = null,
-        func: *const fn (ctx: ?*anyopaque, creds: *const Credentials) void,
+        func: *const fn (ctx: ?*anyopaque, creds: *const Credentials) anyerror!void,
     };
 
     pub const Options = struct {
         transport: ?transport_mod.Transport = null,
         token_url: []const u8 = token_endpoint,
+        jwks_url: []const u8 = jwt.openai_jwks_url,
+        /// Refresh this many seconds before the access token expires.
         refresh_margin_s: i64 = 60,
+        store: ?Store = null,
         on_update: ?Listener = null,
     };
 
-    /// Takes ownership of `creds`.
+    const min_backoff_s = 5;
+    const max_backoff_s = 300;
+
+    /// Takes ownership of `creds`, also on error.
     pub fn init(gpa: Allocator, io: Io, creds: Credentials, options: Options) Allocator.Error!Session {
+        var c = creds;
+        errdefer c.deinit(gpa);
         var std_transport: ?*transport_mod.StdTransport = null;
         const t = options.transport orelse blk: {
             const st = try gpa.create(transport_mod.StdTransport);
@@ -673,15 +782,18 @@ pub const Session = struct {
             .io = io,
             .transport = t,
             .std_transport = std_transport,
-            .creds = creds,
+            .creds = c,
+            .keys = .init(gpa, t, options.jwks_url),
             .token_url = options.token_url,
             .refresh_margin_s = options.refresh_margin_s,
+            .store = options.store,
             .on_update = options.on_update,
         };
     }
 
     pub fn deinit(self: *Session) void {
         self.creds.deinit(self.gpa);
+        self.keys.deinit();
         if (self.std_transport) |st| {
             st.deinit();
             self.gpa.destroy(st);
@@ -689,27 +801,137 @@ pub const Session = struct {
         self.* = undefined;
     }
 
+    /// Swaps in credentials from a new sign-in and clears a latched error.
+    /// Takes ownership of `creds`.
+    pub fn replaceCredentials(self: *Session, creds: Credentials) Io.Cancelable!void {
+        var c = creds;
+        self.mutex.lock(self.io) catch |err| {
+            c.deinit(self.gpa);
+            return err;
+        };
+        defer self.mutex.unlock(self.io);
+        self.creds.deinit(self.gpa);
+        self.creds = c;
+        self.dead = null;
+        self.last_err = null;
+        self.retry_at = 0;
+        self.backoff_s = 0;
+    }
+
+    /// The most recent failure or warning, such as a refresh that failed
+    /// while the old token was still usable. Concurrent callers share it.
+    pub fn lastError(self: *Session) ?Error {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.last_err;
+    }
+
+    /// A copy of the issued client id, kept for the next sign-in.
+    pub fn clientId(self: *Session, gpa: Allocator) Allocator.Error![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return gpa.dupe(u8, self.creds.client_id);
+    }
+
     /// Returns a valid access token, refreshing first when needed. Refuses
     /// when plan usage was not granted. Caller owns the result.
     pub fn accessToken(self: *Session, gpa: Allocator) Error![]u8 {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        self.last_error = null;
         return self.accessTokenLocked(gpa) catch |err| {
-            self.last_error = err;
+            self.last_err = err;
             return err;
         };
     }
 
     fn accessTokenLocked(self: *Session, gpa: Allocator) Error![]u8 {
+        if (self.dead) |err| return err;
         if (!self.creds.planUsageEnabled()) return error.PlanUsageNotGranted;
         const now = Io.Timestamp.now(self.io, .real).toSeconds();
-        if (now + self.refresh_margin_s >= self.creds.expires_at) {
-            try refresh(self.gpa, self.io, self.transport, &self.creds, .{ .token_url = self.token_url });
-            if (self.on_update) |l| l.func(l.ctx, &self.creds);
-            if (!self.creds.planUsageEnabled()) return error.PlanUsageNotGranted;
+        const still_valid = now < self.creds.expires_at;
+        if (now + self.refresh_margin_s < self.creds.expires_at) return gpa.dupe(u8, self.creds.access_token);
+
+        if (now < self.retry_at) {
+            // Backing off after a failed refresh.
+            if (still_valid) return gpa.dupe(u8, self.creds.access_token);
+            return self.last_err orelse error.TokenRequestFailed;
         }
+
+        self.refreshLocked() catch |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
+            if (isTerminal(err)) {
+                self.dead = err;
+                return err;
+            }
+            self.backoff_s = std.math.clamp(self.backoff_s * 2, min_backoff_s, max_backoff_s);
+            self.retry_at = now + self.backoff_s;
+            if (still_valid) {
+                self.last_err = err;
+                return gpa.dupe(u8, self.creds.access_token);
+            }
+            return err;
+        };
+        self.backoff_s = 0;
+        self.retry_at = 0;
+        if (!self.creds.planUsageEnabled()) return error.PlanUsageNotGranted;
         return gpa.dupe(u8, self.creds.access_token);
+    }
+
+    fn refreshLocked(self: *Session) Error!void {
+        const store = self.store orelse {
+            try refresh(self.gpa, self.io, self.transport, &self.creds, .{ .token_url = self.token_url, .keys = &self.keys });
+            self.notify();
+            return;
+        };
+
+        const lock_path = try std.fmt.allocPrint(self.gpa, "{s}.lock", .{store.sub_path});
+        defer self.gpa.free(lock_path);
+        const lock_file = store.dir.createFile(self.io, lock_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+            .permissions = private_file,
+        }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.CredentialsNotSaved,
+        };
+        defer lock_file.close(self.io);
+
+        // Another process may have refreshed while we waited for the lock.
+        if (Credentials.load(self.gpa, self.io, store.dir, store.sub_path)) |loaded_const| {
+            var loaded = loaded_const;
+            if (self.sameAccount(&loaded) and !std.mem.eql(u8, loaded.access_token, self.creds.access_token)) {
+                // Adopt the newer set, including its rotated refresh token.
+                const now = Io.Timestamp.now(self.io, .real).toSeconds();
+                const fresh = now + self.refresh_margin_s < loaded.expires_at;
+                self.creds.deinit(self.gpa);
+                self.creds = loaded;
+                if (fresh) return;
+            } else loaded.deinit(self.gpa);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => {}, // Missing or unreadable: our copy is the source of truth.
+        }
+
+        try refresh(self.gpa, self.io, self.transport, &self.creds, .{ .token_url = self.token_url, .keys = &self.keys });
+        self.creds.save(self.gpa, self.io, store.dir, store.sub_path) catch {
+            self.last_err = error.CredentialsNotSaved;
+        };
+        self.notify();
+    }
+
+    fn sameAccount(self: *const Session, other: *const Credentials) bool {
+        if (!std.mem.eql(u8, self.creds.client_id, other.client_id)) return false;
+        const a = self.creds.subject orelse return other.subject == null;
+        const b = other.subject orelse return false;
+        return std.mem.eql(u8, a, b);
+    }
+
+    fn notify(self: *Session) void {
+        const l = self.on_update orelse return;
+        l.func(l.ctx, &self.creds) catch {
+            self.last_err = error.CredentialsNotSaved;
+        };
     }
 
     pub fn apiKeyProvider(self: *Session) Client.ApiKeyProvider {
@@ -733,6 +955,20 @@ pub const Session = struct {
 pub const CallbackServer = struct {
     server: Io.net.Server,
 
+    pub const WaitOptions = struct {
+        /// Give up after this long with `error.Timeout`.
+        timeout: Io.Duration = .fromSeconds(5 * 60),
+        /// Drop a connection that does not send its request head in time.
+        read_timeout: Io.Duration = .fromSeconds(10),
+    };
+
+    pub const WaitError = Error || Io.net.Server.AcceptError || error{Timeout};
+
+    const WaitEvent = union(enum) {
+        served: WaitError!Callback,
+        timer: Io.Cancelable!void,
+    };
+
     pub fn listen(io: Io, listen_port: u16) !CallbackServer {
         const addr: Io.net.IpAddress = try .parse("127.0.0.1", listen_port);
         return .{ .server = try addr.listen(io, .{ .reuse_address = true }) };
@@ -747,26 +983,66 @@ pub const CallbackServer = struct {
         return self.server.socket.address.getPort();
     }
 
-    /// Serves requests until one hits `/auth/callback`, then validates it
-    /// with `sign_in`. Other paths get a 404 and are ignored.
-    pub fn wait(self: *CallbackServer, io: Io, sign_in: *const SignIn) !Callback {
+    /// Serves requests until one reaches `/auth/callback` with the right
+    /// `state`, then returns the validated callback (or the OAuth error it
+    /// carries). Requests with a wrong or missing state, other paths, and
+    /// clients that stall are answered or dropped, and waiting goes on, so
+    /// a web page or local process cannot abort the sign-in.
+    ///
+    /// Needs an `Io` that supports concurrency for `options.timeout`;
+    /// without it, waits with no overall deadline.
+    pub fn wait(self: *CallbackServer, io: Io, sign_in: *const SignIn, options: WaitOptions) WaitError!Callback {
+        var buf: [2]WaitEvent = undefined;
+        var select: Io.Select(WaitEvent) = .init(io, &buf);
+        select.concurrent(.served, serve, .{ self, io, sign_in, options.read_timeout }) catch
+            return serve(self, io, sign_in, options.read_timeout);
+        select.concurrent(.timer, sleep, .{ io, options.timeout }) catch {
+            select.cancelDiscard();
+            return serve(self, io, sign_in, options.read_timeout);
+        };
+
+        const first = select.await() catch |err| {
+            drain(&select, sign_in.gpa);
+            return err;
+        };
+        drain(&select, sign_in.gpa);
+        return switch (first) {
+            .served => |r| r,
+            .timer => error.Timeout,
+        };
+    }
+
+    /// Cancels the remaining task and frees a callback it may have produced.
+    fn drain(select: *Io.Select(WaitEvent), gpa: Allocator) void {
+        while (select.cancel()) |r| switch (r) {
+            .served => |res| if (res) |cb| {
+                var c = cb;
+                c.deinit(gpa);
+            } else |_| {},
+            .timer => {},
+        };
+    }
+
+    fn sleep(io: Io, d: Io.Duration) Io.Cancelable!void {
+        return io.sleep(d, .awake);
+    }
+
+    fn serve(self: *CallbackServer, io: Io, sign_in: *const SignIn, read_timeout: Io.Duration) WaitError!Callback {
         while (true) {
             const stream = try self.server.accept(io);
             defer stream.close(io);
-            var rbuf: [8192]u8 = undefined;
-            var reader = stream.reader(io, &rbuf);
+
+            var head_buf: [8192]u8 = undefined;
+            const head = readHead(io, stream, &head_buf, read_timeout) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
             var wbuf: [512]u8 = undefined;
             var writer = stream.writer(io, &wbuf);
             const w = &writer.interface;
 
-            const line = reader.interface.takeDelimiterInclusive('\n') catch continue;
-            // Drain headers so the browser sees a clean response.
-            while (true) {
-                const h = reader.interface.takeDelimiterInclusive('\n') catch break;
-                if (std.mem.trim(u8, h, "\r\n").len == 0) break;
-            }
-
-            var parts = std.mem.tokenizeScalar(u8, std.mem.trim(u8, line, "\r\n"), ' ');
+            const line_end = std.mem.findScalar(u8, head, '\n') orelse head.len;
+            var parts = std.mem.tokenizeScalar(u8, std.mem.trim(u8, head[0..line_end], "\r\n"), ' ');
             const method = parts.next() orelse "";
             const target = parts.next() orelse "";
             const path, const query = std.mem.cutScalar(u8, target, '?') orelse .{ target, "" };
@@ -775,14 +1051,40 @@ pub const CallbackServer = struct {
                 continue;
             }
 
-            const result = sign_in.handleCallback(query);
-            if (result) |_| {
+            if (sign_in.handleCallback(query)) |cb| {
                 respond(w, "200 OK", "Signed in. You can close this window.") catch {};
-            } else |_| {
-                respond(w, "400 Bad Request", "Sign in failed. You can close this window.") catch {};
+                return cb;
+            } else |err| switch (err) {
+                // Not from our authorize request: ignore it and keep waiting.
+                error.StateMismatch => {
+                    respond(w, "400 Bad Request", "Invalid sign-in request.") catch {};
+                    continue;
+                },
+                error.OutOfMemory, error.Canceled => return err,
+                else => {
+                    respond(w, "400 Bad Request", "Sign in failed. You can close this window.") catch {};
+                    return err;
+                },
             }
-            return result;
         }
+    }
+
+    /// Reads until the end of the request head or the deadline.
+    fn readHead(io: Io, stream: Io.net.Stream, buf: []u8, timeout: Io.Duration) ![]u8 {
+        const deadline: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = timeout, .clock = .awake } }).toDeadline(io);
+        var len: usize = 0;
+        while (std.mem.find(u8, buf[0..len], "\r\n\r\n") == null) {
+            if (len == buf.len) return error.HeadTooLarge;
+            var data = [_][]u8{buf[len..]};
+            const result = try io.operateTimeout(.{ .net_read = .{
+                .socket_handle = stream.socket.handle,
+                .data = &data,
+            } }, deadline);
+            const n = (try result.net_read).data_len;
+            if (n == 0) return error.EndOfStream;
+            len += n;
+        }
+        return buf[0..len];
     }
 
     fn respond(w: *Io.Writer, status: []const u8, text: []const u8) !void {
@@ -795,6 +1097,7 @@ pub const CallbackServer = struct {
 
 const testing = std.testing;
 const MockTransport = transport_mod.MockTransport;
+const fx = @import("test_fixtures.zig");
 
 const fixed_state: RandomToken = @splat('s');
 const fixed_nonce: RandomToken = @splat('n');
@@ -804,29 +1107,19 @@ fn testSignIn(options: SignInOptions) !SignIn {
     return SignIn.initWithRandom(testing.allocator, options, fixed_state, fixed_nonce, fixed_verifier);
 }
 
-/// Builds an unsigned JWT with the given JSON payload.
-fn fakeJwt(gpa: Allocator, payload: []const u8) ![]u8 {
-    const enc = std.base64.url_safe_no_pad.Encoder;
-    const buf = try gpa.alloc(u8, enc.calcSize(payload.len));
-    defer gpa.free(buf);
-    return std.fmt.allocPrint(gpa, "eyJhbGciOiJSUzI1NiJ9.{s}.sig", .{enc.encode(buf, payload)});
-}
-
-fn idTokenFor(gpa: Allocator, aud: []const u8, nonce: []const u8) ![]u8 {
-    const payload = try std.fmt.allocPrint(gpa,
-        \\{{"iss":"https://auth.openai.com","aud":"{s}","sub":"user-123","email":"a@example.com","exp":9999999999,"nonce":"{s}"}}
-    , .{ aud, nonce });
-    defer gpa.free(payload);
-    return fakeJwt(gpa, payload);
-}
-
-fn tokenBody(gpa: Allocator, id_token: ?[]const u8, scope: []const u8) ![]u8 {
-    if (id_token) |t| return std.fmt.allocPrint(gpa,
+fn tokenBody(comptime id_token: ?[]const u8, comptime scope: []const u8) []const u8 {
+    if (id_token) |t| return std.fmt.comptimePrint(
         \\{{"access_token":"at-1","refresh_token":"rt-1","id_token":"{s}","token_type":"Bearer","expires_in":3600,"scope":"{s}","earliest_refresh_at":123}}
     , .{ t, scope });
-    return std.fmt.allocPrint(gpa,
+    return std.fmt.comptimePrint(
         \\{{"access_token":"at-2","refresh_token":"rt-2","expires_in":3600,"scope":"{s}"}}
     , .{scope});
+}
+
+/// Queues a token response followed by the JWKS fetch it triggers.
+fn replyTokenAndKeys(mock: *MockTransport, comptime id_token: ?[]const u8, comptime scope: []const u8) !void {
+    try mock.reply(.{ .body = tokenBody(id_token, scope) });
+    if (id_token != null) try mock.reply(.{ .body = fx.jwks });
 }
 
 test "PKCE challenge matches RFC 7636 appendix B" {
@@ -897,6 +1190,7 @@ test "handleCallback validates state, errors and issued client id" {
     try testing.expectEqualStrings("openid chatgpt.tokens.use.direct", cb.scope.?);
 
     try testing.expectError(error.StateMismatch, reg.handleCallback("code=c&client_id=oaiapp_new&state=wrong"));
+    try testing.expectError(error.StateMismatch, reg.handleCallback("code=c&client_id=oaiapp_new&state=" ++ fixed_state ++ "x"));
     try testing.expectError(error.StateMismatch, reg.handleCallback("code=c&client_id=oaiapp_new"));
     try testing.expectError(error.AccessDenied, reg.handleCallback("error=access_denied" ++ st));
     try testing.expectError(error.AuthorizationFailed, reg.handleCallback("error=server_error" ++ st));
@@ -912,15 +1206,11 @@ test "handleCallback validates state, errors and issued client id" {
     try testing.expectError(error.ClientIdMismatch, again.handleCallback("code=c&client_id=oaiapp_other" ++ st));
 }
 
-test "exchange posts the form and returns credentials" {
+test "exchange posts the form, verifies the ID token and returns credentials" {
     const gpa = testing.allocator;
     var mock: MockTransport = .init(gpa);
     defer mock.deinit();
-    const idt = try idTokenFor(gpa, "oaiapp_new", &fixed_nonce);
-    defer gpa.free(idt);
-    const body = try tokenBody(gpa, idt, default_scope);
-    defer gpa.free(body);
-    try mock.reply(.{ .body = body });
+    try replyTokenAndKeys(&mock, fx.new_ok, default_scope);
 
     var s = try testSignIn(.{ .host_id = "h" });
     defer s.deinit();
@@ -944,70 +1234,72 @@ test "exchange posts the form and returns credentials" {
         "&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&resource=https%3A%2F%2Fapi.openai.com%2Fv1", req.body.?);
     // The dynamic id is never sent to the token endpoint.
     try testing.expect(std.mem.find(u8, req.body.?, dynamic_client_id) == null);
+    try testing.expectEqualStrings(jwt.openai_jwks_url, mock.requests.items[1].url);
 }
 
-test "exchange enforces the plan scope and ID token checks" {
+test "exchange enforces the plan scope, ID token checks and account" {
     const gpa = testing.allocator;
     var s = try testSignIn(.{ .client_id = "oaiapp_x", .host_id = "h" });
     defer s.deinit();
     var cb = try s.handleCallback("code=c&state=" ++ fixed_state);
     defer cb.deinit(gpa);
-    const good_id = try idTokenFor(gpa, "oaiapp_x", &fixed_nonce);
-    defer gpa.free(good_id);
 
     {
         var mock: MockTransport = .init(gpa);
         defer mock.deinit();
-        const body = try tokenBody(gpa, good_id, "openid profile email");
-        defer gpa.free(body);
-        try mock.reply(.{ .body = body });
-        try mock.reply(.{ .body = body });
+        try replyTokenAndKeys(&mock, fx.x_ok, "openid profile email");
+        try replyTokenAndKeys(&mock, fx.x_ok, "openid profile email");
         try testing.expectError(error.PlanUsageNotGranted, s.exchange(testing.io, mock.transport(), &cb, .{}));
         // Identity-only sign-in can still be kept on request.
         var creds = try s.exchange(testing.io, mock.transport(), &cb, .{ .require_plan_scope = false });
         defer creds.deinit(gpa);
         try testing.expect(!creds.planUsageEnabled());
     }
-    const bad_tokens = [_][]const u8{
-        try idTokenFor(gpa, "oaiapp_other", &fixed_nonce),
-        try idTokenFor(gpa, "oaiapp_x", "wrong-nonce"),
-        try fakeJwt(gpa, "{\"iss\":\"https://evil\",\"aud\":\"oaiapp_x\",\"sub\":\"u\",\"exp\":9999999999,\"nonce\":\"" ++ fixed_nonce ++ "\"}"),
-        try fakeJwt(gpa, "{\"iss\":\"https://auth.openai.com\",\"aud\":\"oaiapp_x\",\"sub\":\"u\",\"exp\":1,\"nonce\":\"" ++ fixed_nonce ++ "\"}"),
-        try gpa.dupe(u8, "not-a-jwt"),
+    const bad = .{
+        fx.bad_aud, fx.bad_nonce, fx.bad_iss,      fx.bad_exp,  fx.bad_key,
+        fx.bad_alg, fx.bad_none,  fx.bad_tampered, "not-a-jwt",
     };
-    defer for (bad_tokens) |t| gpa.free(t);
-    for (bad_tokens) |t| {
+    inline for (bad) |t| {
         var mock: MockTransport = .init(gpa);
         defer mock.deinit();
-        const body = try tokenBody(gpa, t, default_scope);
-        defer gpa.free(body);
-        try mock.reply(.{ .body = body });
+        try replyTokenAndKeys(&mock, t, default_scope);
         try testing.expectError(error.InvalidTokenResponse, s.exchange(testing.io, mock.transport(), &cb, .{}));
     }
+    // Reauthorizing as a different account is refused.
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+        try replyTokenAndKeys(&mock, fx.x_other_sub, default_scope);
+        try testing.expectError(error.AccountMismatch, s.exchange(testing.io, mock.transport(), &cb, .{ .expected_subject = "user-123" }));
+    }
     // aud may be an array.
-    const arr = try fakeJwt(gpa, "{\"iss\":\"https://auth.openai.com\",\"aud\":[\"x\",\"oaiapp_x\"],\"sub\":\"u\",\"exp\":9999999999,\"nonce\":\"" ++ fixed_nonce ++ "\"}");
-    defer gpa.free(arr);
-    var claims = try validateIdToken(gpa, arr, "oaiapp_x", &fixed_nonce, 0);
-    claims.deinit();
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+        try replyTokenAndKeys(&mock, fx.x_array_aud, default_scope);
+        var creds = try s.exchange(testing.io, mock.transport(), &cb, .{ .expected_subject = "user-123" });
+        creds.deinit(gpa);
+    }
 }
 
 fn signInAllocFailures(gpa: Allocator) !void {
     var mock: MockTransport = .init(gpa);
     defer mock.deinit();
-    const idt = try idTokenFor(gpa, "oaiapp_new", &fixed_nonce);
-    defer gpa.free(idt);
-    const body = try tokenBody(gpa, idt, default_scope);
-    defer gpa.free(body);
+    const body = tokenBody(fx.new_ok, default_scope);
     try mock.reply(.{ .body = body });
+    try mock.reply(.{ .body = fx.jwks });
     try mock.reply(.{ .body = body });
 
     var s = try SignIn.initWithRandom(gpa, .{ .host_id = "h", .app_name = "a" }, fixed_state, fixed_nonce, fixed_verifier);
     defer s.deinit();
     var cb = try s.handleCallback("code=c&scope=x&client_id=oaiapp_new&state=" ++ fixed_state);
     defer cb.deinit(gpa);
-    var creds = try s.exchange(testing.io, mock.transport(), &cb, .{});
+    var keys: jwt.KeyCache = .init(gpa, mock.transport(), jwt.openai_jwks_url);
+    defer keys.deinit();
+    var creds = try s.exchange(testing.io, mock.transport(), &cb, .{ .keys = &keys });
     defer creds.deinit(gpa);
-    try refresh(gpa, testing.io, mock.transport(), &creds, .{});
+    // The refresh returns an ID token for oaiapp_new and user-123: accepted.
+    try refresh(gpa, testing.io, mock.transport(), &creds, .{ .keys = &keys });
 }
 
 test "sign-in does not leak on allocation failure" {
@@ -1045,9 +1337,7 @@ test "refresh rotates tokens and keeps the grant" {
     const gpa = testing.allocator;
     var mock: MockTransport = .init(gpa);
     defer mock.deinit();
-    const body = try tokenBody(gpa, null, default_scope);
-    defer gpa.free(body);
-    try mock.reply(.{ .body = body });
+    try replyTokenAndKeys(&mock, null, default_scope);
     var creds = try testCreds(0, default_scope);
     defer creds.deinit(gpa);
 
@@ -1061,6 +1351,24 @@ test "refresh rotates tokens and keeps the grant" {
         "&resource=https%3A%2F%2Fapi.openai.com%2Fv1", mock.requests.items[0].body.?);
 }
 
+test "refresh verifies a rotated ID token and its account" {
+    const gpa = testing.allocator;
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try replyTokenAndKeys(&mock, fx.x_refresh, default_scope);
+    try replyTokenAndKeys(&mock, fx.x_refresh_other_sub, default_scope);
+    try replyTokenAndKeys(&mock, fx.bad_key, default_scope);
+    var creds = try testCreds(0, default_scope);
+    defer creds.deinit(gpa);
+
+    try refresh(gpa, testing.io, mock.transport(), &creds, .{});
+    try testing.expectEqualStrings(fx.x_refresh, creds.id_token.?);
+    try testing.expectError(error.AccountMismatch, refresh(gpa, testing.io, mock.transport(), &creds, .{}));
+    try testing.expectError(error.InvalidTokenResponse, refresh(gpa, testing.io, mock.transport(), &creds, .{}));
+    // Failed refreshes leave the last good set in place.
+    try testing.expectEqualStrings(fx.x_refresh, creds.id_token.?);
+}
+
 test "refresh failures keep or drop credentials correctly" {
     const gpa = testing.allocator;
     var mock: MockTransport = .init(gpa);
@@ -1072,6 +1380,20 @@ test "refresh failures keep or drop credentials correctly" {
     try testing.expectError(error.ApiConnection, refresh(gpa, testing.io, mock.transport(), &creds, .{}));
     try testing.expectEqualStrings("rt-old", creds.refresh_token.?);
     try testing.expectError(error.ReauthRequired, refresh(gpa, testing.io, mock.transport(), &creds, .{}));
+}
+
+test "token lifetime is clamped" {
+    try testing.expectEqual(@as(i64, 3600), lifetime(null));
+    try testing.expectEqual(@as(i64, 0), lifetime(-5));
+    try testing.expectEqual(@as(i64, 86400), lifetime(std.math.maxInt(i64)));
+    const gpa = testing.allocator;
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "{\"access_token\":\"a\",\"expires_in\":9223372036854775807}" });
+    var creds = try testCreds(0, default_scope);
+    defer creds.deinit(gpa);
+    try refresh(gpa, testing.io, mock.transport(), &creds, .{});
+    try testing.expect(creds.expires_at <= Io.Timestamp.now(testing.io, .real).toSeconds() + 86400);
 }
 
 test "Credentials JSON round trip" {
@@ -1102,32 +1424,36 @@ test "Credentials save and load" {
     defer back.deinit(gpa);
     try testing.expectEqual(@as(i64, 8), back.expires_at);
     try testing.expectEqualStrings("at-old", back.access_token);
-    if (@hasDecl(Io.File.Permissions, "fromMode") and @import("builtin").os.tag != .windows) {
+    if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
         const st = try tmp.dir.statFile(testing.io, "auth.json", .{});
         try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
     }
+    try testing.expectError(error.FileNotFound, Credentials.load(gpa, testing.io, tmp.dir, "missing.json"));
 }
 
 const UpdateCounter = struct {
     n: u32 = 0,
-    fn onUpdate(ctx: ?*anyopaque, _: *const Credentials) void {
+    fail: bool = false,
+    fn onUpdate(ctx: ?*anyopaque, _: *const Credentials) anyerror!void {
         const self: *UpdateCounter = @ptrCast(@alignCast(ctx.?));
         self.n += 1;
+        if (self.fail) return error.DiskFull;
     }
 };
+
+fn nowS() i64 {
+    return Io.Timestamp.now(testing.io, .real).toSeconds();
+}
 
 test "Session feeds Client and refreshes near expiry" {
     const gpa = testing.allocator;
     var auth_mock: MockTransport = .init(gpa);
     defer auth_mock.deinit();
-    const body = try tokenBody(gpa, null, default_scope);
-    defer gpa.free(body);
-    try auth_mock.reply(.{ .body = body });
+    try replyTokenAndKeys(&auth_mock, null, default_scope);
 
     var updates: UpdateCounter = .{};
     // Expires in 30s, inside the 60s margin, so the first use refreshes.
-    const now = Io.Timestamp.now(testing.io, .real).toSeconds();
-    var session = try Session.init(gpa, testing.io, try testCreds(now + 30, default_scope), .{
+    var session = try Session.init(gpa, testing.io, try testCreds(nowS() + 30, default_scope), .{
         .transport = auth_mock.transport(),
         .on_update = .{ .ctx = &updates, .func = UpdateCounter.onUpdate },
     });
@@ -1147,6 +1473,106 @@ test "Session feeds Client and refreshes near expiry" {
     // Only one refresh: the new token is good for an hour.
     try testing.expectEqual(@as(usize, 1), auth_mock.requests.items.len);
     try testing.expectEqual(@as(u32, 1), updates.n);
+    try testing.expectEqual(@as(?Error, null), session.lastError());
+}
+
+test "Session keeps a valid token through transient refresh failures and backs off" {
+    const gpa = testing.allocator;
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try mock.reply(.{ .status = 503, .body = "{}" });
+    var session = try Session.init(gpa, testing.io, try testCreds(nowS() + 30, default_scope), .{ .transport = mock.transport() });
+    defer session.deinit();
+
+    const t1 = try session.accessToken(gpa);
+    defer gpa.free(t1);
+    try testing.expectEqualStrings("at-old", t1);
+    try testing.expectEqual(@as(?Error, error.TokenRequestFailed), session.lastError());
+    // Inside the backoff window, no new request is made.
+    const t2 = try session.accessToken(gpa);
+    defer gpa.free(t2);
+    try testing.expectEqual(@as(usize, 1), mock.requests.items.len);
+
+    // Once the token has expired, the failure is returned.
+    session.creds.expires_at = nowS() - 1;
+    try testing.expectError(error.TokenRequestFailed, session.accessToken(gpa));
+    try testing.expectEqual(@as(usize, 1), mock.requests.items.len);
+}
+
+test "Session latches terminal errors until new credentials arrive" {
+    const gpa = testing.allocator;
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try mock.reply(.{ .status = 400, .body = "{\"error\":\"refresh_token_reused\"}" });
+    var session = try Session.init(gpa, testing.io, try testCreds(nowS() - 1, default_scope), .{ .transport = mock.transport() });
+    defer session.deinit();
+
+    try testing.expectError(error.ReauthRequired, session.accessToken(gpa));
+    try testing.expectError(error.ReauthRequired, session.accessToken(gpa));
+    try testing.expectEqual(@as(usize, 1), mock.requests.items.len);
+
+    const id = try session.clientId(gpa);
+    defer gpa.free(id);
+    try testing.expectEqualStrings("oaiapp_x", id);
+    try session.replaceCredentials(try testCreds(nowS() + 3600, default_scope));
+    const t = try session.accessToken(gpa);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("at-old", t);
+}
+
+test "Session reports a failed save but keeps the new token" {
+    const gpa = testing.allocator;
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try replyTokenAndKeys(&mock, null, default_scope);
+    var updates: UpdateCounter = .{ .fail = true };
+    var session = try Session.init(gpa, testing.io, try testCreds(nowS() - 1, default_scope), .{
+        .transport = mock.transport(),
+        .on_update = .{ .ctx = &updates, .func = UpdateCounter.onUpdate },
+    });
+    defer session.deinit();
+    const t = try session.accessToken(gpa);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("at-2", t);
+    try testing.expectEqual(@as(?Error, error.CredentialsNotSaved), session.lastError());
+}
+
+test "Session with a store saves, and adopts a token another process rotated" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try replyTokenAndKeys(&mock, null, default_scope);
+
+    const store: Session.Store = .{ .dir = tmp.dir, .sub_path = "auth.json" };
+    var session = try Session.init(gpa, testing.io, try testCreds(nowS() - 1, default_scope), .{ .transport = mock.transport(), .store = store });
+    defer session.deinit();
+
+    // Our own refresh is written to the file.
+    const t1 = try session.accessToken(gpa);
+    defer gpa.free(t1);
+    var saved = try Credentials.load(gpa, testing.io, tmp.dir, "auth.json");
+    defer saved.deinit(gpa);
+    try testing.expectEqualStrings("at-2", saved.access_token);
+
+    // Another process rotates and saves a fresh set; we adopt it with no request.
+    var other = try Credentials.dupe(gpa, .{
+        .client_id = "oaiapp_x",
+        .access_token = "at-from-other",
+        .refresh_token = "rt-from-other",
+        .scope = default_scope,
+        .expires_at = nowS() + 3600,
+        .subject = "user-123",
+    });
+    defer other.deinit(gpa);
+    try other.save(gpa, testing.io, tmp.dir, "auth.json");
+    session.creds.expires_at = nowS() - 1;
+    const t2 = try session.accessToken(gpa);
+    defer gpa.free(t2);
+    try testing.expectEqualStrings("at-from-other", t2);
+    try testing.expectEqualStrings("rt-from-other", session.creds.refresh_token.?);
+    try testing.expectEqual(@as(usize, 1), mock.requests.items.len);
 }
 
 test "Session refuses tokens without the plan scope" {
@@ -1158,47 +1584,83 @@ test "Session refuses tokens without the plan scope" {
     var client = try Client.init(gpa, testing.io, .{ .api_key_provider = session.apiKeyProvider(), .transport = mock.transport() });
     defer client.deinit();
     try testing.expectError(error.ApiKeyUnavailable, client.send(.GET, "/models", null, .{}));
-    try testing.expectEqual(@as(?Error, error.PlanUsageNotGranted), session.last_error);
+    try testing.expectEqual(@as(?Error, error.PlanUsageNotGranted), session.lastError());
     try testing.expectEqual(@as(usize, 0), mock.requests.items.len);
 }
 
-fn sendCallback(port: u16, target: []const u8, out: *[512]u8, out_len: *usize) void {
+fn sendRaw(port: u16, request: []const u8, out: *[512]u8, out_len: *usize) void {
     const io = testing.io;
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", port) catch return;
     const stream = addr.connect(io, .{ .mode = .stream }) catch return;
     defer stream.close(io);
     var wbuf: [512]u8 = undefined;
     var writer = stream.writer(io, &wbuf);
-    writer.interface.print("GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{target}) catch return;
+    writer.interface.writeAll(request) catch return;
     writer.interface.flush() catch return;
     var rbuf: [512]u8 = undefined;
     var reader = stream.reader(io, &rbuf);
     out_len.* = reader.interface.readSliceShort(out) catch 0;
 }
 
-test "CallbackServer ignores other paths and returns the validated callback" {
+const Probe = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+    fn text(self: *const Probe) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn stallThenSend(port: u16, probes: *[4]Probe) void {
+    const io = testing.io;
+    // A client that connects and never sends anything.
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", port) catch return;
+    const stalled = addr.connect(io, .{ .mode = .stream }) catch return;
+    defer stalled.close(io);
+    sendRaw(port, "GET /favicon.ico HTTP/1.1\r\n\r\n", &probes[0].buf, &probes[0].len);
+    // A forged callback with the wrong state must not end the sign-in.
+    sendRaw(port, "GET " ++ callback_path ++ "?state=x&error=access_denied HTTP/1.1\r\n\r\n", &probes[1].buf, &probes[1].len);
+    sendRaw(port, "GET " ++ callback_path ++ "?code=c HTTP/1.1\r\n\r\n", &probes[2].buf, &probes[2].len);
+    sendRaw(port, "GET " ++ callback_path ++ "?code=abc&state=" ++ fixed_state ++ " HTTP/1.1\r\nHost: x\r\n\r\n", &probes[3].buf, &probes[3].len);
+}
+
+test "CallbackServer survives stalls, other paths and forged callbacks" {
     const io = testing.io;
     var server = try CallbackServer.listen(io, 0);
     defer server.deinit(io);
     var s = try testSignIn(.{ .client_id = "oaiapp_x", .host_id = "h", .port = server.port() });
     defer s.deinit();
 
-    var r1: [512]u8 = undefined;
-    var r1_len: usize = 0;
-    var r2: [512]u8 = undefined;
-    var r2_len: usize = 0;
-    const t = try std.Thread.spawn(.{}, struct {
-        fn run(p: u16, a: *[512]u8, al: *usize, b: *[512]u8, bl: *usize) void {
-            sendCallback(p, "/favicon.ico", a, al);
-            sendCallback(p, callback_path ++ "?code=abc&state=" ++ fixed_state, b, bl);
-        }
-    }.run, .{ server.port(), &r1, &r1_len, &r2, &r2_len });
-
-    var cb = try server.wait(io, &s);
+    var probes: [4]Probe = @splat(.{});
+    const t = try std.Thread.spawn(.{}, stallThenSend, .{ server.port(), &probes });
+    var cb = try server.wait(io, &s, .{ .read_timeout = .fromMilliseconds(200) });
     defer cb.deinit(testing.allocator);
     t.join();
     try testing.expectEqualStrings("abc", cb.code);
     try testing.expectEqualStrings("oaiapp_x", cb.client_id);
-    try testing.expect(std.mem.startsWith(u8, r1[0..r1_len], "HTTP/1.1 404"));
-    try testing.expect(std.mem.startsWith(u8, r2[0..r2_len], "HTTP/1.1 200"));
+    try testing.expect(std.mem.startsWith(u8, probes[0].text(), "HTTP/1.1 404"));
+    try testing.expect(std.mem.startsWith(u8, probes[1].text(), "HTTP/1.1 400"));
+    try testing.expect(std.mem.startsWith(u8, probes[2].text(), "HTTP/1.1 400"));
+    try testing.expect(std.mem.startsWith(u8, probes[3].text(), "HTTP/1.1 200"));
+}
+
+test "CallbackServer returns an OAuth error that carries the right state" {
+    const io = testing.io;
+    var server = try CallbackServer.listen(io, 0);
+    defer server.deinit(io);
+    var s = try testSignIn(.{ .client_id = "oaiapp_x", .host_id = "h", .port = server.port() });
+    defer s.deinit();
+    var probe: Probe = .{};
+    const t = try std.Thread.spawn(.{}, sendRaw, .{ server.port(), "GET " ++ callback_path ++ "?error=access_denied&state=" ++ fixed_state ++ " HTTP/1.1\r\n\r\n", &probe.buf, &probe.len });
+    try testing.expectError(error.AccessDenied, server.wait(io, &s, .{}));
+    t.join();
+    try testing.expect(std.mem.startsWith(u8, probe.text(), "HTTP/1.1 400"));
+}
+
+test "CallbackServer gives up after the overall timeout" {
+    const io = testing.io;
+    var server = try CallbackServer.listen(io, 0);
+    defer server.deinit(io);
+    var s = try testSignIn(.{ .client_id = "oaiapp_x", .host_id = "h", .port = server.port() });
+    defer s.deinit();
+    try testing.expectError(error.Timeout, server.wait(io, &s, .{ .timeout = .fromMilliseconds(100) }));
 }
