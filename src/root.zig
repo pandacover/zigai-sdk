@@ -16,6 +16,8 @@ pub const chat = @import("resources/chat.zig");
 pub const responses = @import("resources/responses.zig");
 pub const embeddings = @import("resources/embeddings.zig");
 pub const models = @import("resources/models.zig");
+pub const files = @import("resources/files.zig");
+pub const uploads = @import("resources/uploads.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
