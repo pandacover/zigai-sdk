@@ -1,0 +1,153 @@
+//! Generated from openai-node `src/resources/admin/organization/users/roles.ts`.
+//! Do not edit by hand: regenerate with `tools/gen_resources.py`.
+
+const std = @import("std");
+const Client = @import("../../../../Client.zig");
+const common = @import("../../../resource_util.zig");
+const Root = @This();
+const M_admin_organization_roles = @import("../roles.zig");
+const M_admin_organization_users_users = @import("users.zig");
+
+pub const Roles = struct {
+    client: *Client,
+
+    /// Assigns an organization role to a user within the organization.
+    pub fn create(self: Roles, user_id: []const u8, params: Root.RoleCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.RoleCreateResponse) {
+        const path = try common.buildPath(self.client.gpa, "/organization/users/{}/roles", .{ user_id });
+        defer self.client.gpa.free(path);
+        const o = common.adminAuth(opts);
+        return self.client.post(Root.RoleCreateResponse, path, params, o);
+    }
+
+    /// Retrieves an organization role assigned to a user.
+    pub fn retrieve(self: Roles, user_id: []const u8, role_id: []const u8, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.RoleRetrieveResponse) {
+        const path = try common.buildPath(self.client.gpa, "/organization/users/{}/roles/{}", .{ user_id, role_id });
+        defer self.client.gpa.free(path);
+        const o = common.adminAuth(opts);
+        return self.client.request(Root.RoleRetrieveResponse, .GET, path, null, o);
+    }
+
+    pub fn list(self: Roles, user_id: []const u8, params: Root.RoleListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.RoleListResponse)) {
+        const path = try common.buildPath(self.client.gpa, "/organization/users/{}/roles", .{ user_id });
+        defer self.client.gpa.free(path);
+        const o = common.adminAuth(opts);
+        const full = try common.withQuery(self.client.gpa, path, params);
+        defer self.client.gpa.free(full);
+        return self.client.request(common.List(Root.RoleListResponse), .GET, full, null, o);
+    }
+
+    /// Unassigns an organization role from a user within the organization.
+    pub fn delete(self: Roles, user_id: []const u8, role_id: []const u8, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.RoleDeleteResponse) {
+        const path = try common.buildPath(self.client.gpa, "/organization/users/{}/roles/{}", .{ user_id, role_id });
+        defer self.client.gpa.free(path);
+        const o = common.adminAuth(opts);
+        return self.client.request(Root.RoleDeleteResponse, .DELETE, path, null, o);
+    }
+};
+
+pub const RoleListResponsesPage = common.List(Root.RoleListResponse);
+
+/// Role assignment linking a user to a role.
+pub const RoleCreateResponse = struct {
+    /// Always `user.role`.
+    object: []const u8 = "user.role",
+    /// Details about a role that can be assigned through the public Roles API.
+    role: M_admin_organization_roles.Role,
+    /// Represents an individual `user` within an organization.
+    user: M_admin_organization_users_users.OrganizationUser,
+};
+
+/// Detailed information about a role assignment entry returned when listing
+/// assignments.
+pub const RoleRetrieveResponse = struct {
+    /// Identifier for the role.
+    id: []const u8,
+    /// Principals from which the role assignment is inherited, when available.
+    assignment_sources: ?[]const Root.RoleRetrieveResponse.AssignmentSource = null,
+    /// When the role was created.
+    created_at: ?i64 = null,
+    /// Identifier of the actor who created the role.
+    created_by: ?[]const u8 = null,
+    /// User details for the actor that created the role, when available.
+    created_by_user_obj: ?std.json.Value = null,
+    /// Description of the role.
+    description: ?[]const u8 = null,
+    /// Arbitrary metadata stored on the role.
+    metadata: ?std.json.Value = null,
+    /// Name of the role.
+    name: []const u8,
+    /// Permissions associated with the role.
+    permissions: []const []const u8,
+    /// Whether the role is predefined by OpenAI.
+    predefined_role: bool,
+    /// Resource type the role applies to.
+    resource_type: []const u8,
+    /// When the role was last updated.
+    updated_at: ?i64 = null,
+
+    pub const AssignmentSource = struct {
+        principal_id: []const u8,
+        principal_type: []const u8,
+    };
+};
+
+/// Detailed information about a role assignment entry returned when listing
+/// assignments.
+pub const RoleListResponse = struct {
+    /// Identifier for the role.
+    id: []const u8,
+    /// Principals from which the role assignment is inherited, when available.
+    assignment_sources: ?[]const Root.RoleListResponse.AssignmentSource = null,
+    /// When the role was created.
+    created_at: ?i64 = null,
+    /// Identifier of the actor who created the role.
+    created_by: ?[]const u8 = null,
+    /// User details for the actor that created the role, when available.
+    created_by_user_obj: ?std.json.Value = null,
+    /// Description of the role.
+    description: ?[]const u8 = null,
+    /// Arbitrary metadata stored on the role.
+    metadata: ?std.json.Value = null,
+    /// Name of the role.
+    name: []const u8,
+    /// Permissions associated with the role.
+    permissions: []const []const u8,
+    /// Whether the role is predefined by OpenAI.
+    predefined_role: bool,
+    /// Resource type the role applies to.
+    resource_type: []const u8,
+    /// When the role was last updated.
+    updated_at: ?i64 = null,
+
+    pub const AssignmentSource = struct {
+        principal_id: []const u8,
+        principal_type: []const u8,
+    };
+};
+
+/// Confirmation payload returned after unassigning a role.
+pub const RoleDeleteResponse = struct {
+    /// Whether the assignment was removed.
+    deleted: bool,
+    /// Identifier for the deleted assignment, such as `group.role.deleted` or
+    /// `user.role.deleted`.
+    object: []const u8,
+};
+
+pub const RoleCreateParams = struct {
+    /// Identifier of the role to assign.
+    role_id: []const u8,
+};
+
+pub const RoleRetrieveParams = struct {
+};
+
+pub const RoleListParams = struct {
+    after: ?[]const u8 = null,
+    limit: ?i64 = null,
+    /// Sort order for the returned organization roles.
+    order: ?[]const u8 = null,
+};
+
+pub const RoleDeleteParams = struct {
+};

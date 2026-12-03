@@ -27,12 +27,17 @@ pub const Error = error{
     UnexpectedStatus,
     /// The request never got a response (DNS, TCP, TLS, reset...).
     ApiConnection,
+    /// No response head arrived within the request timeout. Retried like
+    /// `ApiConnection` (openai-node's `APIConnectionTimeoutError`).
+    Timeout,
     /// The server sent an `error` event in the middle of a stream.
     StreamError,
     /// The response body was not the JSON shape we expected.
     InvalidResponse,
     /// No API key was given and `OPENAI_API_KEY` was not set.
     MissingApiKey,
+    /// The `api_key_provider` callback could not supply a key.
+    ApiKeyUnavailable,
     /// The base URL could not be used (bad syntax, scheme or host).
     InvalidUrl,
     /// The system CA certificates could not be loaded for HTTPS.
