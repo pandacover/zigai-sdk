@@ -528,3 +528,20 @@ test "vector store file batches" {
 test {
     _ = common;
 }
+
+test "poll waits on unknown status and rejects a missing status" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "{\"id\":\"file_1\",\"status\":\"some_new_state\"}" });
+    try mock.reply(.{ .body = "{\"id\":\"file_1\",\"status\":\"completed\"}" });
+    try mock.reply(.{ .body = "{\"id\":\"file_1\"}" });
+    var client = try testClient(&mock);
+    defer client.deinit();
+    const f = (VectorStores{ .client = &client }).files();
+
+    const done = try f.poll("vs_1", "file_1", .{ .interval_ms = 0 }, .{});
+    defer done.deinit();
+    try testing.expectEqualStrings("completed", done.value.status);
+    try testing.expectError(error.InvalidResponse, f.poll("vs_1", "file_1", .{ .interval_ms = 0 }, .{}));
+    try testing.expectEqual(@as(usize, 3), mock.requests.items.len);
+}

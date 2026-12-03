@@ -137,12 +137,30 @@ pub const Files = struct {
         return self.api().discard(.DELETE, p, "*/*", opts);
     }
 
-    /// Downloads the file's bytes, like `containers.files.content.retrieve`.
+    /// Downloads the file into memory, like
+    /// `containers.files.content.retrieve`. Files over `max_len` fail with
+    /// `error.ResponseTooLarge`; use `contentTo` to stream large files.
     /// Caller owns the result.
-    pub fn content(self: Files, container_id: []const u8, file_id: []const u8, opts: RequestOptions) Error![]u8 {
+    pub fn content(self: Files, container_id: []const u8, file_id: []const u8, max_len: usize, opts: RequestOptions) (Error || error{ResponseTooLarge})![]u8 {
         const p = try common.path(self.client.gpa, "/containers/{s}/files/{s}/content", .{ container_id, file_id });
         defer self.client.gpa.free(p);
-        return self.api().bytes(.GET, p, "application/binary", opts);
+        const o = try self.api().options(opts, &.{.{ .name = "Accept", .value = "application/binary" }});
+        defer self.api().freeOpts(opts, o);
+        const res = try self.client.send(.GET, p, null, o);
+        defer res.close();
+        return res.readAll(self.client.gpa, max_len) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.StreamTooLong => error.ResponseTooLarge,
+            error.ReadFailed => error.ApiConnection,
+        };
+    }
+
+    /// Streams the file's bytes into `writer` without buffering it all.
+    /// Returns the number of bytes written.
+    pub fn contentTo(self: Files, container_id: []const u8, file_id: []const u8, writer: *std.Io.Writer, opts: RequestOptions) (Error || error{WriteFailed})!u64 {
+        const p = try common.path(self.client.gpa, "/containers/{s}/files/{s}/content", .{ container_id, file_id });
+        defer self.client.gpa.free(p);
+        return self.api().streamTo(.GET, p, "application/binary", writer, opts);
     }
 };
 
@@ -196,6 +214,8 @@ test "container files" {
     try mock.reply(.{ .body = "{\"object\":\"list\",\"data\":[" ++ f ++ "],\"has_more\":false}" });
     try mock.reply(.{ .body = "hello" });
     try mock.reply(.{});
+    try mock.reply(.{ .body = "hello" });
+    try mock.reply(.{ .body = "hello" });
     var client = try Client.init(testing.allocator, testing.io, .{ .api_key = "k", .transport = mock.transport() });
     defer client.deinit();
     const files = (Containers{ .client = &client }).files();
@@ -207,7 +227,7 @@ test "container files" {
 
     (try files.retrieve("cntr_1", "cfile_1", .{})).deinit();
     (try files.list("cntr_1", .{ .order = .asc }, .{})).deinit();
-    const bytes = try files.content("cntr_1", "cfile_1", .{});
+    const bytes = try files.content("cntr_1", "cfile_1", 1024, .{});
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("hello", bytes);
     try files.delete("cntr_1", "cfile_1", .{});
@@ -218,4 +238,14 @@ test "container files" {
     try testing.expectEqualStrings("https://api.openai.com/v1/containers/cntr_1/files/cfile_1/content", r[3].url);
     try testing.expectEqualStrings("application/binary", r[3].header("Accept").?);
     try testing.expectEqual(std.http.Method.DELETE, r[4].method);
+
+    // Too large for the limit gives a clear error.
+    try testing.expectError(error.ResponseTooLarge, files.content("cntr_1", "cfile_1", 3, .{}));
+
+    // contentTo streams into any writer.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const n = try files.contentTo("cntr_1", "cfile_1", &out.writer, .{});
+    try testing.expectEqual(@as(u64, 5), n);
+    try testing.expectEqualStrings("hello", out.written());
 }

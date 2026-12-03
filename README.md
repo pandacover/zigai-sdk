@@ -106,4 +106,4 @@ zig build test
 
 ## Not yet ported
 
-Request timeouts, pagination helpers, file uploads (files, audio, images), and the other API resources (batches, fine-tuning, realtime, webhooks). Container file uploads from raw bytes and vector store `upload` helpers need multipart support; today they take a `file_id` from the Files API.
+Request timeouts, pagination helpers, file uploads (files, audio, images), and the other API resources (batches, fine-tuning, realtime, webhooks). Assistant streams give typed events (use `appendText` to rebuild message text) but not openai-node's snapshot helpers like `finalRun()` and `finalMessages()`. Container file uploads from raw bytes and vector store `upload` helpers need multipart support; today they take a `file_id` from the Files API.

@@ -595,13 +595,24 @@ pub const StreamEvent = struct {
         other: std.json.Value,
     };
 
-    /// The text added by a "thread.message.delta" event, if any.
+    /// The text of the first text part of a "thread.message.delta" event,
+    /// if any. Deltas usually carry one part; use `appendText` to get all.
     pub fn textDelta(self: StreamEvent) ?[]const u8 {
         if (self.data != .message_delta) return null;
         for (self.data.message_delta.delta.content) |c| {
             if (c.text) |t| if (t.value) |v| return v;
         }
         return null;
+    }
+
+    /// Appends the text of every text part of a "thread.message.delta"
+    /// event to `out`. Calling this for each event rebuilds the message
+    /// text, like the snapshots openai-node's `AssistantStream` keeps.
+    pub fn appendText(self: StreamEvent, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
+        if (self.data != .message_delta) return;
+        for (self.data.message_delta.delta.content) |c| {
+            if (c.text) |t| if (t.value) |v| try out.appendSlice(gpa, v);
+        }
     }
 };
 
@@ -621,26 +632,22 @@ fn openStream(client: *Client, p: []const u8, body_params: anytype, opts: Reques
 pub const AssistantStream = struct {
     gpa: Allocator,
     response: *transport.Response,
-    decoder: sse.Decoder,
-    line: std.ArrayList(u8) = .empty,
-    pending_cr: bool = false,
+    reader: sse.EventReader,
     done: bool = false,
-    eof: bool = false,
     error_info: ?*errors.ErrorInfo = null,
 
     pub fn init(gpa: Allocator, response: *transport.Response, error_info: ?*errors.ErrorInfo) AssistantStream {
-        return .{ .gpa = gpa, .response = response, .decoder = .init(gpa), .error_info = error_info };
+        return .{ .gpa = gpa, .response = response, .reader = .init(gpa, response.body), .error_info = error_info };
     }
 
     pub fn deinit(self: *AssistantStream) void {
-        self.decoder.deinit();
-        self.line.deinit(self.gpa);
+        self.reader.deinit();
         self.response.close();
     }
 
     pub fn next(self: *AssistantStream) !?Parsed(StreamEvent) {
         while (!self.done) {
-            const ev = (try self.nextEvent()) orelse {
+            const ev = (try self.reader.next()) orelse {
                 self.done = true;
                 return null;
             };
@@ -649,10 +656,14 @@ pub const AssistantStream = struct {
                 self.done = true;
                 return null;
             }
-            if (std.mem.eql(u8, name, "error")) {
+            const is_error_event = std.mem.eql(u8, name, "error");
+            if (is_error_event or try hasErrorField(self.gpa, ev.data)) {
                 self.done = true;
                 if (self.error_info) |info| {
-                    const wrapped = try std.fmt.allocPrint(self.gpa, "{{\"error\":{s}}}", .{ev.data});
+                    const wrapped = if (is_error_event)
+                        try std.fmt.allocPrint(self.gpa, "{{\"error\":{s}}}", .{ev.data})
+                    else
+                        try self.gpa.dupe(u8, ev.data);
                     defer self.gpa.free(wrapped);
                     try info.set(self.gpa, null, wrapped, self.response.header("x-request-id"));
                 }
@@ -662,53 +673,33 @@ pub const AssistantStream = struct {
         }
         return null;
     }
-
-    fn nextEvent(self: *AssistantStream) !?sse.Event {
-        while (!self.eof) {
-            const line = (try self.readLine()) orelse {
-                self.eof = true;
-                return try self.decoder.flush();
-            };
-            if (try self.decoder.decode(line)) |ev| return ev;
-        }
-        return null;
-    }
-
-    fn readLine(self: *AssistantStream) !?[]const u8 {
-        self.line.clearRetainingCapacity();
-        const r = self.response.body;
-        while (true) {
-            const buf = r.buffered();
-            if (buf.len == 0) {
-                r.fillMore() catch |err| switch (err) {
-                    error.EndOfStream => return if (self.line.items.len > 0) self.line.items else null,
-                    error.ReadFailed => return error.ApiConnection,
-                };
-                continue;
-            }
-            if (self.pending_cr) {
-                self.pending_cr = false;
-                if (buf[0] == '\n') {
-                    r.toss(1);
-                    continue;
-                }
-            }
-            if (std.mem.findAny(u8, buf, "\r\n")) |i| {
-                try self.appendLine(buf[0..i]);
-                self.pending_cr = buf[i] == '\r';
-                r.toss(i + 1);
-                return self.line.items;
-            }
-            try self.appendLine(buf);
-            r.toss(buf.len);
-        }
-    }
-
-    fn appendLine(self: *AssistantStream, bytes: []const u8) !void {
-        if (self.line.items.len + bytes.len > sse.max_line_len) return error.InvalidResponse;
-        try self.line.appendSlice(self.gpa, bytes);
-    }
 };
+
+/// True when the payload has a non-null top-level `error` field. Scans the
+/// tokens without building a tree.
+fn hasErrorField(gpa: Allocator, data: []const u8) !bool {
+    var scanner: std.json.Scanner = .initCompleteInput(gpa, data);
+    defer scanner.deinit();
+    if ((scanner.next() catch return false) != .object_begin) return false;
+    while (true) {
+        const tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        switch (tok) {
+            .object_end => return false,
+            .string, .allocated_string => |key| {
+                const is_error = std.mem.eql(u8, key, "error");
+                if (tok == .allocated_string) gpa.free(key);
+                if (is_error) {
+                    return (scanner.peekNextTokenType() catch return false) != .null;
+                }
+                scanner.skipValue() catch return false;
+            },
+            else => return false,
+        }
+    }
+}
 
 fn parseEvent(gpa: Allocator, name: []const u8, data: []const u8) !Parsed(StreamEvent) {
     const arena = try gpa.create(std.heap.ArenaAllocator);
@@ -718,30 +709,30 @@ fn parseEvent(gpa: Allocator, name: []const u8, data: []const u8) !Parsed(Stream
         gpa.destroy(arena);
     }
     const a = arena.allocator();
-    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, data, opts) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidResponse,
-    };
-    const parsed: StreamEvent.Data = (if (std.mem.eql(u8, name, "thread.created"))
-        StreamEvent.Data{ .thread = try fromValue(Thread, a, value) }
+    // The event name picks the type, so known events are parsed once,
+    // straight into their struct.
+    const parsed: StreamEvent.Data = if (std.mem.eql(u8, name, "thread.created"))
+        .{ .thread = try parseAs(Thread, a, data) }
     else if (std.mem.eql(u8, name, "thread.run.step.delta"))
-        StreamEvent.Data{ .run_step_delta = try fromValue(RunStepDeltaEvent, a, value) }
+        .{ .run_step_delta = try parseAs(RunStepDeltaEvent, a, data) }
     else if (std.mem.startsWith(u8, name, "thread.run.step."))
-        StreamEvent.Data{ .run_step = try fromValue(RunStep, a, value) }
+        .{ .run_step = try parseAs(RunStep, a, data) }
     else if (std.mem.startsWith(u8, name, "thread.run."))
-        StreamEvent.Data{ .run = try fromValue(Run, a, value) }
+        .{ .run = try parseAs(Run, a, data) }
     else if (std.mem.eql(u8, name, "thread.message.delta"))
-        StreamEvent.Data{ .message_delta = try fromValue(MessageDeltaEvent, a, value) }
+        .{ .message_delta = try parseAs(MessageDeltaEvent, a, data) }
     else if (std.mem.startsWith(u8, name, "thread.message."))
-        StreamEvent.Data{ .message = try fromValue(Message, a, value) }
+        .{ .message = try parseAs(Message, a, data) }
     else
-        StreamEvent.Data{ .other = value });
+        .{ .other = try parseAs(std.json.Value, a, data) };
     return .{ .arena = arena, .value = .{ .event = try a.dupe(u8, name), .data = parsed } };
 }
 
-fn fromValue(comptime T: type, a: Allocator, value: std.json.Value) !T {
-    return std.json.parseFromValueLeaky(T, a, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+fn parseAs(comptime T: type, a: Allocator, data: []const u8) !T {
+    return std.json.parseFromSliceLeaky(T, a, data, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidResponse,
     };
@@ -956,7 +947,7 @@ test "run stream yields typed assistant events" {
         \\data: {"id":"msg_1","object":"thread.message.delta","delta":{"content":[{"index":0,"type":"text","text":{"value":"Hel"}}]}}
         \\
         \\event: thread.message.delta
-        \\data: {"id":"msg_1","object":"thread.message.delta","delta":{"content":[{"index":0,"type":"text","text":{"value":"lo"}}]}}
+        \\data: {"id":"msg_1","object":"thread.message.delta","delta":{"content":[{"index":0,"type":"text","text":{"value":"l"}},{"index":1,"type":"text","text":{"value":"o"}}]}}
         \\
         \\event: thread.run.step.delta
         \\data: {"id":"step_1","object":"thread.run.step.delta","delta":{"step_details":{"type":"tool_calls"}}}
@@ -986,7 +977,7 @@ test "run stream yields typed assistant events" {
         defer ev.deinit();
         try names.appendSlice(testing.allocator, @tagName(ev.value.data));
         try names.append(testing.allocator, ' ');
-        if (ev.value.textDelta()) |d| try text.appendSlice(testing.allocator, d);
+        try ev.value.appendText(testing.allocator, &text);
         if (std.mem.eql(u8, ev.value.event, "thread.run.completed")) {
             final_status = try testing.allocator.dupe(u8, ev.value.data.run.status);
         }
@@ -1057,4 +1048,21 @@ fn streamAndPollAllocFailures(gpa: Allocator) !void {
 
 test "assistant stream and poll do not leak on allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, streamAndPollAllocFailures, .{});
+}
+
+test "assistant stream treats a payload error field as a stream error" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "event: thread.run.failed\ndata: {\"id\":\"run_1\",\"error\":null,\"status\":\"failed\"}\n\ndata: {\"error\":{\"message\":\"bad\",\"code\":\"x\"}}\n\n" });
+    var client = try testClient(&mock);
+    defer client.deinit();
+    var info: errors.ErrorInfo = .{};
+    defer info.deinit();
+    var stream = try (Threads{ .client = &client }).runs().createStream("t", .{ .assistant_id = "a" }, .{ .error_info = &info });
+    defer stream.deinit();
+    const first = (try stream.next()).?;
+    defer first.deinit();
+    try testing.expectEqualStrings("failed", first.value.data.run.status);
+    try testing.expectError(error.StreamError, stream.next());
+    try testing.expectEqualStrings("bad", info.message.?);
 }

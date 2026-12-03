@@ -90,6 +90,76 @@ pub const Decoder = struct {
     }
 };
 
+/// Reads raw SSE events from a response body. Shared by `Stream(T)` and
+/// other typed streams. Returned events are valid until the next call.
+pub const EventReader = struct {
+    gpa: Allocator,
+    body: *Io.Reader,
+    decoder: Decoder,
+    line: std.ArrayList(u8) = .empty,
+    /// The previous line ended in '\r'; skip a following '\n'.
+    pending_cr: bool = false,
+    eof: bool = false,
+
+    pub fn init(gpa: Allocator, body: *Io.Reader) EventReader {
+        return .{ .gpa = gpa, .body = body, .decoder = .init(gpa) };
+    }
+
+    pub fn deinit(self: *EventReader) void {
+        self.decoder.deinit();
+        self.line.deinit(self.gpa);
+    }
+
+    /// Returns the next event, or null at the end of the body.
+    pub fn next(self: *EventReader) !?Event {
+        while (!self.eof) {
+            const line = (try self.readLine()) orelse {
+                self.eof = true;
+                return try self.decoder.flush();
+            };
+            if (try self.decoder.decode(line)) |ev| return ev;
+        }
+        return null;
+    }
+
+    /// Reads one line ended by CR, LF or CRLF. Returns null at end of
+    /// stream when nothing is left.
+    fn readLine(self: *EventReader) !?[]const u8 {
+        self.line.clearRetainingCapacity();
+        const r = self.body;
+        while (true) {
+            const buf = r.buffered();
+            if (buf.len == 0) {
+                r.fillMore() catch |err| switch (err) {
+                    error.EndOfStream => return if (self.line.items.len > 0) self.line.items else null,
+                    error.ReadFailed => return error.ApiConnection,
+                };
+                continue;
+            }
+            if (self.pending_cr) {
+                self.pending_cr = false;
+                if (buf[0] == '\n') {
+                    r.toss(1);
+                    continue;
+                }
+            }
+            if (std.mem.findAny(u8, buf, "\r\n")) |i| {
+                try self.appendLine(buf[0..i]);
+                self.pending_cr = buf[i] == '\r';
+                r.toss(i + 1);
+                return self.line.items;
+            }
+            try self.appendLine(buf);
+            r.toss(buf.len);
+        }
+    }
+
+    fn appendLine(self: *EventReader, bytes: []const u8) !void {
+        if (self.line.items.len + bytes.len > max_line_len) return error.InvalidResponse;
+        try self.line.appendSlice(self.gpa, bytes);
+    }
+};
+
 /// A typed stream of JSON events, like openai-node's `Stream<T>`.
 ///
 /// Each call to `next` returns one parsed event that the caller must
@@ -102,34 +172,29 @@ pub fn Stream(comptime T: type) type {
 
         gpa: Allocator,
         response: *transport.Response,
-        decoder: Decoder,
-        line: std.ArrayList(u8) = .empty,
-        /// The previous line ended in '\r'; skip a following '\n'.
-        pending_cr: bool = false,
+        reader: EventReader,
         done: bool = false,
-        eof: bool = false,
         error_info: ?*errors.ErrorInfo = null,
 
         pub fn init(gpa: Allocator, response: *transport.Response, error_info: ?*errors.ErrorInfo) Self {
             return .{
                 .gpa = gpa,
                 .response = response,
-                .decoder = .init(gpa),
+                .reader = .init(gpa, response.body),
                 .error_info = error_info,
             };
         }
 
         /// Closes the underlying response. Safe to call before the end.
         pub fn deinit(self: *Self) void {
-            self.decoder.deinit();
-            self.line.deinit(self.gpa);
+            self.reader.deinit();
             self.response.close();
         }
 
         /// Returns the next event, or null at the end of the stream.
         pub fn next(self: *Self) !?std.json.Parsed(T) {
             while (!self.done) {
-                const ev = (try self.nextEvent()) orelse {
+                const ev = (try self.reader.next()) orelse {
                     self.done = true;
                     return null;
                 };
@@ -181,54 +246,6 @@ pub fn Stream(comptime T: type) type {
                 else => return error.InvalidResponse,
             };
             return .{ .arena = arena, .value = out };
-        }
-
-        fn nextEvent(self: *Self) !?Event {
-            while (!self.eof) {
-                const line = (try self.readLine()) orelse {
-                    self.eof = true;
-                    return try self.decoder.flush();
-                };
-                if (try self.decoder.decode(line)) |ev| return ev;
-            }
-            return null;
-        }
-
-        /// Reads one line ended by CR, LF or CRLF. Returns null at end of
-        /// stream when nothing is left.
-        fn readLine(self: *Self) !?[]const u8 {
-            self.line.clearRetainingCapacity();
-            const r = self.response.body;
-            while (true) {
-                const buf = r.buffered();
-                if (buf.len == 0) {
-                    r.fillMore() catch |err| switch (err) {
-                        error.EndOfStream => return if (self.line.items.len > 0) self.line.items else null,
-                        error.ReadFailed => return error.ApiConnection,
-                    };
-                    continue;
-                }
-                if (self.pending_cr) {
-                    self.pending_cr = false;
-                    if (buf[0] == '\n') {
-                        r.toss(1);
-                        continue;
-                    }
-                }
-                if (std.mem.findAny(u8, buf, "\r\n")) |i| {
-                    try self.appendLine(buf[0..i]);
-                    self.pending_cr = buf[i] == '\r';
-                    r.toss(i + 1);
-                    return self.line.items;
-                }
-                try self.appendLine(buf);
-                r.toss(buf.len);
-            }
-        }
-
-        fn appendLine(self: *Self, bytes: []const u8) !void {
-            if (self.line.items.len + bytes.len > max_line_len) return error.InvalidResponse;
-            try self.line.appendSlice(self.gpa, bytes);
         }
     };
 }

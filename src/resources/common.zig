@@ -112,8 +112,13 @@ fn appendField(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, comptime n
         },
         .@"enum" => try appendPair(gpa, out, first, name, @tagName(value)),
         .pointer => |p| {
-            if (p.child == u8) {
-                try appendPair(gpa, out, first, name, value);
+            const is_string = p.child == u8 or switch (@typeInfo(p.child)) {
+                .array => |arr| arr.child == u8,
+                else => false,
+            };
+            if (is_string) {
+                const str: []const u8 = value;
+                try appendPair(gpa, out, first, name, str);
             } else {
                 for (value) |item| try appendField(gpa, out, first, name ++ "[]", item);
             }
@@ -207,6 +212,20 @@ pub const Api = struct {
         };
     }
 
+    /// Sends a request and streams the body into `writer` without
+    /// buffering it. Returns the number of bytes written.
+    pub fn streamTo(self: Api, method: std.http.Method, p: []const u8, accept: []const u8, writer: *std.Io.Writer, opts: RequestOptions) (Error || error{WriteFailed})!u64 {
+        const o = try self.options(opts, &.{.{ .name = "Accept", .value = accept }});
+        defer self.freeOpts(opts, o);
+        const res = try self.client.send(method, p, null, o);
+        defer res.close();
+        const n = res.body.streamRemaining(writer) catch |err| switch (err) {
+            error.ReadFailed => return error.ApiConnection,
+            error.WriteFailed => return error.WriteFailed,
+        };
+        return n;
+    }
+
     /// Sends a request and ignores the body (for endpoints with no content).
     pub fn discard(self: Api, method: std.http.Method, p: []const u8, accept: []const u8, opts: RequestOptions) Error!void {
         const b = try self.bytes(method, p, accept, opts);
@@ -258,14 +277,25 @@ pub const Api = struct {
             const status: []const u8 = parsed.value.status;
             if (contains(terminal, status)) return parsed;
             parsed.deinit();
-            if (contains(intermediate, status)) {
-                const ms = interval_ms orelse server_ms orelse 5000;
-                if (ms > 0) try self.client.io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
-            }
-            // Unknown states retry right away, like openai-node.
+            // A body with no status is not the resource we asked for.
+            if (status.len == 0) return error.InvalidResponse;
+            // Intermediate and unknown states (e.g. a status added to the
+            // API later) both wait before the next check, so this never
+            // turns into a tight request loop.
+            _ = intermediate;
+            try self.client.io.sleep(.fromMilliseconds(pollDelayMs(interval_ms, server_ms)), .awake);
         }
     }
 };
+
+/// Longest wait between polls. Caps both `interval_ms` and the server's
+/// `openai-poll-after-ms`, which is untrusted input.
+pub const max_poll_interval_ms: u64 = 60_000;
+
+fn pollDelayMs(interval_ms: ?u64, server_ms: ?u64) i64 {
+    const ms = interval_ms orelse server_ms orelse 5000;
+    return @intCast(@min(ms, max_poll_interval_ms));
+}
 
 fn contains(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, s)) return true;
@@ -293,6 +323,20 @@ test withQuery {
     const n = try withQuery(testing.allocator, "/x", null);
     defer testing.allocator.free(n);
     try testing.expectEqualStrings("/x", n);
+}
+
+test "withQuery accepts string literals" {
+    const s = try withQuery(testing.allocator, "/x", .{ .after = "x", .include = &[_][]const u8{ "a", "b" } });
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings("/x?after=x&include%5B%5D=a&include%5B%5D=b", s);
+}
+
+test pollDelayMs {
+    try testing.expectEqual(@as(i64, 5000), pollDelayMs(null, null));
+    try testing.expectEqual(@as(i64, 10), pollDelayMs(null, 10));
+    try testing.expectEqual(@as(i64, 0), pollDelayMs(0, 10));
+    try testing.expectEqual(@as(i64, 60_000), pollDelayMs(null, std.math.maxInt(u64)));
+    try testing.expectEqual(@as(i64, 60_000), pollDelayMs(std.math.maxInt(u64), null));
 }
 
 test path {
