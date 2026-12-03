@@ -45,6 +45,11 @@ pub const evals = @import("resources/evals.zig");
 pub const graders = @import("resources/graders.zig");
 pub const paging = @import("resources/paging.zig");
 pub const tagged = @import("resources/tagged.zig");
+pub const files = @import("resources/files.zig");
+pub const uploads = @import("resources/uploads.zig");
+pub const images = @import("resources/images.zig");
+pub const audio = @import("resources/audio.zig");
+pub const videos = @import("resources/videos.zig");
 
 test {
     _ = @import("resources/tests/compile_all.zig");

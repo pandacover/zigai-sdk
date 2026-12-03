@@ -19,6 +19,11 @@ Requires Zig 0.17.1 or newer.
 | `client.safety.alerts / cases` | `client.safety().alerts()` / `.cases()` |
 | `client.decisions.create()` | `client.decisions().create()` |
 | `client.contentProvenanceChecks.create()` | `client.contentProvenanceChecks().create()` |
+| `client.files.create / retrieve / list / delete / content / waitForProcessing` | `zigai.files.Files` |
+| `client.uploads.create / cancel / complete`, `uploads.parts.create` | `zigai.uploads.Uploads` |
+| `client.images.generate / edit / createVariation` (with `stream: true`) | `zigai.images.Images`, plus `.generateStream()` / `.editStream()` |
+| `client.audio.speech / transcriptions / translations / voices / voiceConsents` | `zigai.audio.Audio` |
+| `client.videos.*` (create, retrieve, list, delete, downloadContent, edit, extend, remix, characters) | `zigai.videos.Videos` |
 | Auto retries (2 by default) on 408, 409, 429, 5xx and connection errors, with `retry-after`, `retry-after-ms`, `x-should-retry` and exponential backoff with jitter | Same, in `retry.zig` |
 | `BadRequestError`, `AuthenticationError`, `RateLimitError`... | `error.BadRequest`, `error.Authentication`, `error.RateLimit`... plus `ErrorInfo` for message, type, code, param and request id |
 | `Stream<T>` over server-sent events | `sse.Stream(T)` |
@@ -77,6 +82,27 @@ while (try stream.next()) |chunk| {
     defer chunk.deinit();
     if (chunk.value.text()) |t| std.debug.print("{s}", .{t});
 }
+```
+
+### Files and media
+
+Uploads are sent as multipart/form-data. Binary downloads return owned bytes, or a raw response (the `*Response` variants) to read large bodies as they arrive.
+
+```zig
+const files: zigai.files.Files = .{ .client = &client };
+const f = try files.create(.{
+    .file = .{ .filename = "batch.jsonl", .data = jsonl_bytes },
+    .purpose = .batch,
+}, .{});
+defer f.deinit();
+
+const audio: zigai.audio.Audio = .{ .client = &client };
+const t = try audio.transcriptions().create(.{
+    .file = .{ .filename = "talk.mp3", .data = mp3_bytes, .content_type = "audio/mpeg" },
+    .model = "gpt-4o-transcribe",
+}, .{});
+defer t.deinit();
+std.debug.print("{s}\n", .{t.value.text});
 ```
 
 ### Errors
