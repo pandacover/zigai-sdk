@@ -67,8 +67,7 @@ pub const Projects = struct {
     /// Create a new project in the organization. Projects can be created and archived,
     /// but cannot be deleted.
     pub fn create(self: Projects, params: Root.ProjectCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.Project) {
-        const path = try self.client.gpa.dupe(u8, "/organization/projects");
-        defer self.client.gpa.free(path);
+        const path = "/organization/projects";
         const o = common.adminAuth(opts);
         return self.client.post(Root.Project, path, params, o);
     }
@@ -90,8 +89,7 @@ pub const Projects = struct {
     }
 
     pub fn list(self: Projects, params: Root.ProjectListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.Project)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/projects");
-        defer self.client.gpa.free(path);
+        const path = "/organization/projects";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -156,31 +154,31 @@ pub const ProjectCreateParams = struct {
     /// The friendly name of the project, this name appears in reports.
     name: []const u8,
     /// External key ID to associate with the project.
-    external_key_id: ?[]const u8 = null,
+    external_key_id: ?common.Nullable([]const u8) = null,
     /// @deprecated Create the project with the specified data residency region. Your
     /// organization must have access to Data residency functionality in order to use.
     /// See
     /// [data residency controls](https://developers.openai.com/api/docs/guides/your-data#data-residency-controls)
     /// to review the functionality and limitations of setting this field. Deprecated:
     /// use `residency` instead. Do not provide both `geography` and `residency`.
-    geography: ?[]const u8 = null,
+    geography: ?common.Nullable([]const u8) = null,
     /// Create the project with the specified residency configuration. Your organization
     /// must have access to the requested residency configuration in order to use it.
     /// See
     /// [data residency controls](https://developers.openai.com/api/docs/guides/your-data#data-residency-controls)
     /// to review the functionality and limitations of setting this field.
-    residency: ?[]const u8 = null,
+    residency: ?common.Nullable([]const u8) = null,
 };
 
 pub const ProjectUpdateParams = struct {
     /// External key ID to associate with the project.
-    external_key_id: ?[]const u8 = null,
+    external_key_id: ?common.Nullable([]const u8) = null,
     /// @deprecated Geography for the project. Deprecated: use `residency` when creating
     /// a project to configure data residency. This field is retained for backward
     /// compatibility.
-    geography: ?[]const u8 = null,
+    geography: ?common.Nullable([]const u8) = null,
     /// The updated name of the project, this name appears in reports.
-    name: ?[]const u8 = null,
+    name: ?common.Nullable([]const u8) = null,
 };
 
 pub const ProjectListParams = struct {

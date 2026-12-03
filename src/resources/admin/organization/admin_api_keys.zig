@@ -11,8 +11,7 @@ pub const AdminAPIKeys = struct {
 
     /// Create an organization admin API key
     pub fn create(self: AdminAPIKeys, params: Root.AdminAPIKeyCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.AdminAPIKeyCreateResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/admin_api_keys");
-        defer self.client.gpa.free(path);
+        const path = "/organization/admin_api_keys";
         const o = common.adminAuth(opts);
         return self.client.post(Root.AdminAPIKeyCreateResponse, path, params, o);
     }
@@ -26,8 +25,7 @@ pub const AdminAPIKeys = struct {
     }
 
     pub fn list(self: AdminAPIKeys, params: Root.AdminAPIKeyListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.AdminAPIKey)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/admin_api_keys");
-        defer self.client.gpa.free(path);
+        const path = "/organization/admin_api_keys";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -114,6 +112,7 @@ pub const AdminAPIKeyCreateParams = struct {
 };
 
 pub const AdminAPIKeyListParams = struct {
+    limit: ?i64 = null,
     /// Return keys with IDs that come after this ID in the pagination order.
     after: ?[]const u8 = null,
     /// Order results by creation time, ascending or descending.

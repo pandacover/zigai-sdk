@@ -88,9 +88,9 @@ pub const UserCreateParams = struct {
     /// `owner` or `member`
     role: []const u8,
     /// Email of the user to add.
-    email: ?[]const u8 = null,
+    email: ?common.Nullable([]const u8) = null,
     /// The ID of the user.
-    user_id: ?[]const u8 = null,
+    user_id: ?common.Nullable([]const u8) = null,
 };
 
 pub const UserRetrieveParams = struct {
@@ -98,7 +98,7 @@ pub const UserRetrieveParams = struct {
 
 pub const UserUpdateParams = struct {
     /// Body param: `owner` or `member`
-    role: ?[]const u8 = null,
+    role: ?common.Nullable([]const u8) = null,
 };
 
 pub const UserListParams = struct {

@@ -39,13 +39,13 @@ pub const APIKeyCreateResponse = struct {
 
 pub const APIKeyCreateParams = struct {
     /// Body param: Number of seconds until the API key expires.
-    expires_in_seconds: ?i64 = null,
+    expires_in_seconds: ?common.Nullable(i64) = null,
     /// Body param: API key name.
     name: ?[]const u8 = null,
     /// Body param: API key scopes.
     scopes: ?[]const []const u8 = null,
     /// Body param: The monthly hard spend limit for the new API key.
-    spend_limit: ?Root.APIKeyCreateParams.SpendLimit = null,
+    spend_limit: ?common.Nullable(Root.APIKeyCreateParams.SpendLimit) = null,
 
     /// The monthly hard spend limit for the new API key.
     pub const SpendLimit = struct {

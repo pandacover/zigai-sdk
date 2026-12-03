@@ -72,15 +72,15 @@ pub const ProjectHostedToolPermissions = struct {
 
 pub const HostedToolPermissionUpdateParams = struct {
     /// The code interpreter permission update.
-    code_interpreter: ?Root.HostedToolPermissionUpdateParams.CodeInterpreter = null,
+    code_interpreter: ?common.Nullable(Root.HostedToolPermissionUpdateParams.CodeInterpreter) = null,
     /// The file search permission update.
-    file_search: ?Root.HostedToolPermissionUpdateParams.FileSearch = null,
+    file_search: ?common.Nullable(Root.HostedToolPermissionUpdateParams.FileSearch) = null,
     /// The image generation permission update.
-    image_generation: ?Root.HostedToolPermissionUpdateParams.ImageGeneration = null,
+    image_generation: ?common.Nullable(Root.HostedToolPermissionUpdateParams.ImageGeneration) = null,
     /// The MCP permission update.
-    mcp: ?Root.HostedToolPermissionUpdateParams.Mcp = null,
+    mcp: ?common.Nullable(Root.HostedToolPermissionUpdateParams.Mcp) = null,
     /// The web search permission update.
-    web_search: ?Root.HostedToolPermissionUpdateParams.WebSearch = null,
+    web_search: ?common.Nullable(Root.HostedToolPermissionUpdateParams.WebSearch) = null,
 
     /// The code interpreter permission update.
     pub const CodeInterpreter = struct {

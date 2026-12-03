@@ -11,8 +11,7 @@ pub const ExternalKeys = struct {
 
     /// Add an external key config for an organization
     pub fn create(self: ExternalKeys, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.ExternalKey) {
-        const path = try self.client.gpa.dupe(u8, "/organization/external_keys");
-        defer self.client.gpa.free(path);
+        const path = "/organization/external_keys";
         const o = common.adminAuth(opts);
         return self.client.request(Root.ExternalKey, .POST, path, null, o);
     }
@@ -26,8 +25,7 @@ pub const ExternalKeys = struct {
     }
 
     pub fn list(self: ExternalKeys, params: Root.ExternalKeyListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.ExternalKey)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/external_keys");
-        defer self.client.gpa.free(path);
+        const path = "/organization/external_keys";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -91,6 +89,7 @@ pub const ExternalKeyValidateResponse = struct {
 pub const ExternalKeyCreateParams = std.json.Value;
 
 pub const ExternalKeyListParams = struct {
+    limit: ?i64 = null,
     after: ?[]const u8 = null,
     order: ?[]const u8 = null,
     /// Filter by key purpose. When omitted, returns keys of all purposes.

@@ -31,8 +31,7 @@ pub const Users = struct {
     }
 
     pub fn list(self: Users, params: Root.UserListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.OrganizationUser)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/users");
-        defer self.client.gpa.free(path);
+        const path = "/organization/users";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -118,13 +117,13 @@ pub const UserDeleteResponse = struct {
 
 pub const UserUpdateParams = struct {
     /// Developer persona metadata.
-    developer_persona: ?[]const u8 = null,
+    developer_persona: ?common.Nullable([]const u8) = null,
     /// `owner` or `reader`
-    role: ?[]const u8 = null,
+    role: ?common.Nullable([]const u8) = null,
     /// Role ID to assign to the user.
-    role_id: ?[]const u8 = null,
+    role_id: ?common.Nullable([]const u8) = null,
     /// Technical level metadata.
-    technical_level: ?[]const u8 = null,
+    technical_level: ?common.Nullable([]const u8) = null,
 };
 
 pub const UserListParams = struct {

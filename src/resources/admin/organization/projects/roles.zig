@@ -68,7 +68,7 @@ pub const RoleCreateParams = struct {
     /// Unique name for the role.
     role_name: []const u8,
     /// Optional description of the role.
-    description: ?[]const u8 = null,
+    description: ?common.Nullable([]const u8) = null,
 };
 
 pub const RoleRetrieveParams = struct {
@@ -76,11 +76,11 @@ pub const RoleRetrieveParams = struct {
 
 pub const RoleUpdateParams = struct {
     /// Body param: New description for the role.
-    description: ?[]const u8 = null,
+    description: ?common.Nullable([]const u8) = null,
     /// Body param: Updated set of permissions for the role.
-    permissions: ?[]const []const u8 = null,
+    permissions: ?common.Nullable([]const []const u8) = null,
     /// Body param: New name for the role.
-    role_name: ?[]const u8 = null,
+    role_name: ?common.Nullable([]const u8) = null,
 };
 
 pub const RoleListParams = struct {

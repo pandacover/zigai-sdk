@@ -97,9 +97,15 @@ pub const FederationRuleCreateParams = struct {
     name: ?[]const u8 = null,
     permissions: ?Root.FederationRuleCreateParams.Permissions = null,
 
-    pub const Permissions = struct {
-        @"type": ?[]const u8 = null,
-        scopes: ?[]const []const u8 = null,
+    pub const Permissions = union(enum) {
+        service_account_default: Root.FederationRuleCreateParams.ServiceAccountDefault,
+        restricted: Root.FederationRuleCreateParams.Restricted,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     pub const ServiceAccountDefault = struct {
@@ -119,17 +125,23 @@ pub const FederationRuleUpdateParams = struct {
     /// Body param
     attribute_matchers: ?std.json.Value = null,
     /// Body param
-    description: ?[]const u8 = null,
+    description: ?common.Nullable([]const u8) = null,
     /// Body param
     enabled: ?bool = null,
     /// Body param
-    name: ?[]const u8 = null,
+    name: ?common.Nullable([]const u8) = null,
     /// Body param
     permissions: ?Root.FederationRuleUpdateParams.Permissions = null,
 
-    pub const Permissions = struct {
-        @"type": ?[]const u8 = null,
-        scopes: ?[]const []const u8 = null,
+    pub const Permissions = union(enum) {
+        default_permissions_param: Root.FederationRuleUpdateParams.DefaultPermissionsParam,
+        restricted_permissions_param: Root.FederationRuleUpdateParams.RestrictedPermissionsParam,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     pub const DefaultPermissionsParam = struct {

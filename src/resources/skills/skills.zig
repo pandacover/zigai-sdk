@@ -21,8 +21,7 @@ pub const Skills = struct {
 
     /// Create a new skill.
     pub fn create(self: Skills, params: Root.SkillCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.Skill) {
-        const path = try self.client.gpa.dupe(u8, "/skills");
-        defer self.client.gpa.free(path);
+        const path = "/skills";
         return common.postMultipart(Root.Skill, self.client, path, params, opts);
     }
 
@@ -41,8 +40,7 @@ pub const Skills = struct {
     }
 
     pub fn list(self: Skills, params: Root.SkillListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.Skill)) {
-        const path = try self.client.gpa.dupe(u8, "/skills");
-        defer self.client.gpa.free(path);
+        const path = "/skills";
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
         return self.client.request(common.List(Root.Skill), .GET, full, null, opts);

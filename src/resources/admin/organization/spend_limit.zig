@@ -11,24 +11,21 @@ pub const SpendLimit = struct {
 
     /// Get the organization's hard spend limit.
     pub fn retrieve(self: SpendLimit, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.OrganizationSpendLimit) {
-        const path = try self.client.gpa.dupe(u8, "/organization/spend_limit");
-        defer self.client.gpa.free(path);
+        const path = "/organization/spend_limit";
         const o = common.adminAuth(opts);
         return self.client.request(Root.OrganizationSpendLimit, .GET, path, null, o);
     }
 
     /// Create or replace the organization's hard spend limit.
     pub fn update(self: SpendLimit, params: Root.SpendLimitUpdateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.OrganizationSpendLimit) {
-        const path = try self.client.gpa.dupe(u8, "/organization/spend_limit");
-        defer self.client.gpa.free(path);
+        const path = "/organization/spend_limit";
         const o = common.adminAuth(opts);
         return self.client.post(Root.OrganizationSpendLimit, path, params, o);
     }
 
     /// Delete the organization's hard spend limit.
     pub fn delete(self: SpendLimit, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.OrganizationSpendLimitDeleted) {
-        const path = try self.client.gpa.dupe(u8, "/organization/spend_limit");
-        defer self.client.gpa.free(path);
+        const path = "/organization/spend_limit";
         const o = common.adminAuth(opts);
         return self.client.request(Root.OrganizationSpendLimitDeleted, .DELETE, path, null, o);
     }
@@ -82,7 +79,7 @@ pub const SpendLimitUpdateParams = struct {
     threshold_amount: f64,
     /// Configure email notifications when the spend limit is reached. Leave this out to
     /// keep the current settings, or send null to reset to owner-only notifications.
-    notification_channel: ?Root.SpendLimitUpdateParams.NotificationChannel = null,
+    notification_channel: ?common.Nullable(Root.SpendLimitUpdateParams.NotificationChannel) = null,
 
     /// Configure email notifications when the spend limit is reached. Leave this out to
     /// keep the current settings, or send null to reset to owner-only notifications.
@@ -92,6 +89,6 @@ pub const SpendLimitUpdateParams = struct {
         recipients: ?[]const []const u8 = null,
         /// Email subject prefix. Omit to keep it unchanged; send null or an empty string to
         /// clear it.
-        subject_prefix: ?[]const u8 = null,
+        subject_prefix: ?common.Nullable([]const u8) = null,
     };
 };

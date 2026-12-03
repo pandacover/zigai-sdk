@@ -11,8 +11,7 @@ pub const ExternalStorage = struct {
 
     /// Register one customer-managed external storage configuration.
     pub fn create(self: ExternalStorage, params: Root.ExternalStorageCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.ExternalStorageConfiguration) {
-        const path = try self.client.gpa.dupe(u8, "/organization/external_storage");
-        defer self.client.gpa.free(path);
+        const path = "/organization/external_storage";
         const o = common.adminAuth(opts);
         return self.client.post(Root.ExternalStorageConfiguration, path, params, o);
     }
@@ -26,8 +25,7 @@ pub const ExternalStorage = struct {
     }
 
     pub fn list(self: ExternalStorage, params: Root.ExternalStorageListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.ExternalStorageConfiguration)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/external_storage");
-        defer self.client.gpa.free(path);
+        const path = "/organization/external_storage";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -131,20 +129,17 @@ pub const ExternalStorageCreateParams = struct {
     project_id: []const u8,
     provider: Root.ExternalStorageCreateParams.Provider,
 
-    pub const Provider = struct {
-        bucket: ?[]const u8 = null,
-        role_arn: ?[]const u8 = null,
-        @"type": ?[]const u8 = null,
-        account_name: ?[]const u8 = null,
-        container: ?[]const u8 = null,
-        resource_group: ?[]const u8 = null,
-        subscription_id: ?[]const u8 = null,
-        tenant_id: ?[]const u8 = null,
-        workload_identity_pool_id: ?[]const u8 = null,
-        workload_identity_project_number: ?[]const u8 = null,
-        workload_identity_provider_id: ?[]const u8 = null,
-        region: ?[]const u8 = null,
-        tenancy_ocid: ?[]const u8 = null,
+    pub const Provider = union(enum) {
+        aws: Root.ExternalStorageCreateParams.Aws,
+        azure: Root.ExternalStorageCreateParams.Azure,
+        gcp: Root.ExternalStorageCreateParams.Gcp,
+        oci: Root.ExternalStorageCreateParams.Oci,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     pub const Aws = struct {
@@ -179,6 +174,7 @@ pub const ExternalStorageCreateParams = struct {
 };
 
 pub const ExternalStorageListParams = struct {
+    limit: ?i64 = null,
     /// Return external storage configurations after this ID.
     after: ?[]const u8 = null,
     order: ?[]const u8 = null,

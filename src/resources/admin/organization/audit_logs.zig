@@ -11,8 +11,7 @@ pub const AuditLogs = struct {
     client: *Client,
 
     pub fn list(self: AuditLogs, params: Root.AuditLogListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.AuditLogListResponse)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/audit_logs");
-        defer self.client.gpa.free(path);
+        const path = "/organization/audit_logs";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -601,15 +600,15 @@ pub const AuditLogListResponse = struct {
             /// The maximum batch input tokens per day. Only relevant for certain models.
             batch_1_day_max_input_tokens: ?i64 = null,
             /// The maximum audio megabytes per minute. Only relevant for certain models.
-            max_audio_megabytes_per_1_minute: ?i64 = null,
+            max_audio_megabytes_per_1_minute: ?f64 = null,
             /// The maximum images per minute. Only relevant for certain models.
-            max_images_per_1_minute: ?i64 = null,
+            max_images_per_1_minute: ?f64 = null,
             /// The maximum requests per day. Only relevant for certain models.
-            max_requests_per_1_day: ?i64 = null,
+            max_requests_per_1_day: ?f64 = null,
             /// The maximum requests per minute.
-            max_requests_per_1_minute: ?i64 = null,
+            max_requests_per_1_minute: ?f64 = null,
             /// The maximum tokens per minute.
-            max_tokens_per_1_minute: ?i64 = null,
+            max_tokens_per_1_minute: ?f64 = null,
         };
     };
 

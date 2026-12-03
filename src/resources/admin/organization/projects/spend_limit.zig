@@ -82,7 +82,7 @@ pub const SpendLimitUpdateParams = struct {
     threshold_amount: f64,
     /// Configure email notifications when the spend limit is reached. Leave this out to
     /// keep the current settings, or send null to reset to owner-only notifications.
-    notification_channel: ?Root.SpendLimitUpdateParams.NotificationChannel = null,
+    notification_channel: ?common.Nullable(Root.SpendLimitUpdateParams.NotificationChannel) = null,
 
     /// Configure email notifications when the spend limit is reached. Leave this out to
     /// keep the current settings, or send null to reset to owner-only notifications.
@@ -92,6 +92,6 @@ pub const SpendLimitUpdateParams = struct {
         recipients: ?[]const []const u8 = null,
         /// Email subject prefix. Omit to keep it unchanged; send null or an empty string to
         /// clear it.
-        subject_prefix: ?[]const u8 = null,
+        subject_prefix: ?common.Nullable([]const u8) = null,
     };
 };

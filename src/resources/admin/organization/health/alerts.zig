@@ -45,7 +45,7 @@ pub const HealthAlert = struct {
         cached_input_token_count: ?i64 = null,
         input_token_count: ?i64 = null,
         /// Configured consecutive breaching minutes required to trigger.
-        consecutive_minutes: ?i64 = null,
+        consecutive_minutes: ?f64 = null,
         metric: ?[]const u8 = null,
         /// Enforced quota scope, which can be shared by multiple models.
         rate_limit_scope: ?[]const u8 = null,
@@ -88,7 +88,7 @@ pub const HealthAlert = struct {
 
     pub const RateLimitUtilization = struct {
         /// Configured consecutive breaching minutes required to trigger.
-        consecutive_minutes: i64,
+        consecutive_minutes: f64,
         metric: []const u8,
         /// Enforced quota scope, which can be shared by multiple models.
         rate_limit_scope: []const u8,

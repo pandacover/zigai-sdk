@@ -59,29 +59,30 @@ pub const AlertRules = struct {
 pub const AlertRuleCreateParams = struct {
     condition: Root.AlertRuleCreateParams.Condition,
     name: []const u8,
-    enabled: ?bool = null,
-    filters: ?Root.AlertRuleCreateParams.Filters = null,
-    notifications: ?Root.AlertRuleCreateParams.Notifications = null,
+    enabled: ?common.Nullable(bool) = null,
+    filters: ?common.Nullable(Root.AlertRuleCreateParams.Filters) = null,
+    notifications: ?common.Nullable(Root.AlertRuleCreateParams.Notifications) = null,
 
-    pub const Condition = struct {
-        threshold: ?f64 = null,
-        @"type": ?[]const u8 = null,
-        /// Evaluation window in seconds. Must be 300, 900, or 1800 (5, 15, or 30 minutes).
-        window_seconds: ?i64 = null,
-        status_class: ?[]const u8 = null,
-        status_codes: ?[]const i64 = null,
-        metric: ?[]const u8 = null,
-        consecutive_minutes: ?i64 = null,
-        source_tier: ?[]const u8 = null,
+    pub const Condition = union(enum) {
+        error_rate: Root.AlertRuleCreateParams.ErrorRate,
+        prompt_cache_hit_rate: Root.AlertRuleCreateParams.PromptCacheHitRate,
+        rate_limit_utilization: Root.AlertRuleCreateParams.RateLimitUtilization,
+        service_tier_fallback_rate: Root.AlertRuleCreateParams.ServiceTierFallbackRate,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     pub const ErrorRate = struct {
         threshold: f64,
         @"type": []const u8 = "error_rate",
         /// Evaluation window in seconds. Must be 300, 900, or 1800 (5, 15, or 30 minutes).
-        window_seconds: i64,
+        window_seconds: f64,
         status_class: ?[]const u8 = null,
-        status_codes: ?[]const i64 = null,
+        status_codes: ?common.Nullable([]const i64) = null,
     };
 
     pub const PromptCacheHitRate = struct {
@@ -92,21 +93,21 @@ pub const AlertRuleCreateParams = struct {
     pub const RateLimitUtilization = struct {
         metric: []const u8,
         @"type": []const u8 = "rate_limit_utilization",
-        consecutive_minutes: ?i64 = null,
-        threshold: ?f64 = null,
+        consecutive_minutes: ?common.Nullable(f64) = null,
+        threshold: ?common.Nullable(f64) = null,
     };
 
     pub const ServiceTierFallbackRate = struct {
         threshold: f64,
         @"type": []const u8 = "service_tier_fallback_rate",
-        source_tier: ?[]const u8 = null,
+        source_tier: ?common.Nullable([]const u8) = null,
     };
 
     pub const Filters = struct {
-        models: ?[]const []const u8 = null,
+        models: ?common.Nullable([]const []const u8) = null,
         observability_tags: ?[]const []const u8 = null,
-        project_ids: ?[]const []const u8 = null,
-        service_tiers: ?[]const []const u8 = null,
+        project_ids: ?common.Nullable([]const []const u8) = null,
+        service_tiers: ?common.Nullable([]const []const u8) = null,
     };
 
     pub const Notifications = struct {
@@ -131,7 +132,7 @@ pub const AlertRuleRetrieveParams = struct {
 
 pub const AlertRuleUpdateParams = struct {
     /// Body param
-    expected_version: i64,
+    expected_version: f64,
     /// Body param: Update settings for the current condition type. To change the type,
     /// create a new alert rule.
     condition: ?Root.AlertRuleUpdateParams.Condition = null,
@@ -145,25 +146,26 @@ pub const AlertRuleUpdateParams = struct {
     /// retain their current values. An empty object resets both channels to disabled.
     notifications: ?Root.AlertRuleUpdateParams.Notifications = null,
 
-    pub const Condition = struct {
-        threshold: ?f64 = null,
-        @"type": ?[]const u8 = null,
-        /// Evaluation window in seconds. Must be 300, 900, or 1800 (5, 15, or 30 minutes).
-        window_seconds: ?i64 = null,
-        status_class: ?[]const u8 = null,
-        status_codes: ?[]const i64 = null,
-        metric: ?[]const u8 = null,
-        consecutive_minutes: ?i64 = null,
-        source_tier: ?[]const u8 = null,
+    pub const Condition = union(enum) {
+        error_rate: Root.AlertRuleUpdateParams.ErrorRate,
+        prompt_cache_hit_rate: Root.AlertRuleUpdateParams.PromptCacheHitRate,
+        rate_limit_utilization: Root.AlertRuleUpdateParams.RateLimitUtilization,
+        service_tier_fallback_rate: Root.AlertRuleUpdateParams.ServiceTierFallbackRate,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     pub const ErrorRate = struct {
         threshold: f64,
         @"type": []const u8 = "error_rate",
         /// Evaluation window in seconds. Must be 300, 900, or 1800 (5, 15, or 30 minutes).
-        window_seconds: i64,
+        window_seconds: f64,
         status_class: ?[]const u8 = null,
-        status_codes: ?[]const i64 = null,
+        status_codes: ?common.Nullable([]const i64) = null,
     };
 
     pub const PromptCacheHitRate = struct {
@@ -174,21 +176,21 @@ pub const AlertRuleUpdateParams = struct {
     pub const RateLimitUtilization = struct {
         metric: []const u8,
         @"type": []const u8 = "rate_limit_utilization",
-        consecutive_minutes: ?i64 = null,
-        threshold: ?f64 = null,
+        consecutive_minutes: ?common.Nullable(f64) = null,
+        threshold: ?common.Nullable(f64) = null,
     };
 
     pub const ServiceTierFallbackRate = struct {
         threshold: f64,
         @"type": []const u8 = "service_tier_fallback_rate",
-        source_tier: ?[]const u8 = null,
+        source_tier: ?common.Nullable([]const u8) = null,
     };
 
     pub const Filters = struct {
-        models: ?[]const []const u8 = null,
+        models: ?common.Nullable([]const []const u8) = null,
         observability_tags: ?[]const []const u8 = null,
-        project_ids: ?[]const []const u8 = null,
-        service_tiers: ?[]const []const u8 = null,
+        project_ids: ?common.Nullable([]const []const u8) = null,
+        service_tiers: ?common.Nullable([]const []const u8) = null,
     };
 
     /// Partially update notification settings. Omitted channels and fields retain their
@@ -211,7 +213,7 @@ pub const AlertRuleUpdateParams = struct {
 };
 
 pub const AlertRuleListParams = struct {
-    after: ?[]const u8 = null,
+    page: ?[]const u8 = null,
     limit: ?i64 = null,
     enabled: ?bool = null,
     @"type": ?[]const u8 = null,
@@ -219,5 +221,5 @@ pub const AlertRuleListParams = struct {
 
 pub const AlertRuleDeleteParams = struct {
     /// Query param
-    expected_version: i64,
+    expected_version: f64,
 };

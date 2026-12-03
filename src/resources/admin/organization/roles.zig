@@ -11,8 +11,7 @@ pub const Roles = struct {
 
     /// Creates a custom role for the organization.
     pub fn create(self: Roles, params: Root.RoleCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.Role) {
-        const path = try self.client.gpa.dupe(u8, "/organization/roles");
-        defer self.client.gpa.free(path);
+        const path = "/organization/roles";
         const o = common.adminAuth(opts);
         return self.client.post(Root.Role, path, params, o);
     }
@@ -34,8 +33,7 @@ pub const Roles = struct {
     }
 
     pub fn list(self: Roles, params: Root.RoleListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.Role)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/roles");
-        defer self.client.gpa.free(path);
+        const path = "/organization/roles";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -88,16 +86,16 @@ pub const RoleCreateParams = struct {
     /// Unique name for the role.
     role_name: []const u8,
     /// Optional description of the role.
-    description: ?[]const u8 = null,
+    description: ?common.Nullable([]const u8) = null,
 };
 
 pub const RoleUpdateParams = struct {
     /// New description for the role.
-    description: ?[]const u8 = null,
+    description: ?common.Nullable([]const u8) = null,
     /// Updated set of permissions for the role.
-    permissions: ?[]const []const u8 = null,
+    permissions: ?common.Nullable([]const []const u8) = null,
     /// New name for the role.
-    role_name: ?[]const u8 = null,
+    role_name: ?common.Nullable([]const u8) = null,
 };
 
 pub const RoleListParams = struct {

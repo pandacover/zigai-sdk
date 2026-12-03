@@ -13,8 +13,7 @@ pub const Decisions = struct {
     /// Use this endpoint to quickly answer classification or scoring questions about
     /// some input. You can ask multiple questions in one request.
     pub fn create(self: Decisions, params: Root.DecisionCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.Decision) {
-        const path = try self.client.gpa.dupe(u8, "/decisions");
-        defer self.client.gpa.free(path);
+        const path = "/decisions";
         return self.client.post(Root.Decision, path, params, opts);
     }
 };
@@ -226,7 +225,7 @@ pub const DecisionCreateParams = struct {
     /// or score. Answers come back in the same order.
     questions: []const Root.DecisionCreateParams.Question,
     /// Partition prompt cache reuse by caller-provided key.
-    prompt_cache_key: ?[]const u8 = null,
+    prompt_cache_key: ?common.Nullable([]const u8) = null,
     /// Options for prompt caching. Supported for `gpt-5.6` and later models. By
     /// default, OpenAI automatically chooses one implicit cache breakpoint. You can add
     /// explicit breakpoints to content blocks with `prompt_cache_breakpoint`. Each
@@ -236,18 +235,21 @@ pub const DecisionCreateParams = struct {
     /// `ttl` defaults to `30m`, which is currently the only supported value. See the
     /// [prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching)
     /// for current details.
-    prompt_cache_options: ?Root.DecisionCreateParams.PromptCacheOptions = null,
+    prompt_cache_options: ?common.Nullable(Root.DecisionCreateParams.PromptCacheOptions) = null,
     /// Opaque caller-provided end-user identifier, scoped by the verified org. Match
     /// Responses' limit; this is never the authenticated user identity.
-    safety_identifier: ?[]const u8 = null,
+    safety_identifier: ?common.Nullable([]const u8) = null,
 
-    pub const Question = struct {
-        instructions: ?std.json.Value = null,
-        @"type": ?[]const u8 = null,
-        name: ?[]const u8 = null,
-        /// Provide between 2 and 255 choices. Each choice must be unique.
-        choices: ?[]const Root.DecisionCreateParams.QuestionParamChoice.Choice = null,
-        levels: ?[]const Root.DecisionCreateParams.QuestionParamScore.Level = null,
+    pub const Question = union(enum) {
+        predicate: Root.DecisionCreateParams.QuestionParamPredicate,
+        choice: Root.DecisionCreateParams.QuestionParamChoice,
+        score: Root.DecisionCreateParams.QuestionParamScore,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     /// A user message containing input text, images, or JSON.
@@ -280,7 +282,7 @@ pub const DecisionCreateParams = struct {
         content: std.json.Value,
         role: []const u8 = "assistant",
         /// The phase of an assistant message.
-        phase: ?[]const u8 = null,
+        phase: ?common.Nullable([]const u8) = null,
         @"type": ?[]const u8 = null,
 
         pub const DecisionInputOutputText = struct {
@@ -299,9 +301,9 @@ pub const DecisionCreateParams = struct {
         call_id: []const u8,
         name: []const u8,
         @"type": []const u8 = "function_call",
-        id: ?[]const u8 = null,
-        namespace: ?[]const u8 = null,
-        status: ?[]const u8 = null,
+        id: ?common.Nullable([]const u8) = null,
+        namespace: ?common.Nullable([]const u8) = null,
+        status: ?common.Nullable([]const u8) = null,
     };
 
     pub const DecisionInputFunctionCallOutput = struct {
@@ -309,8 +311,8 @@ pub const DecisionCreateParams = struct {
         /// Text evidence or an ordered list of text and image parts.
         output: std.json.Value,
         @"type": []const u8 = "function_call_output",
-        id: ?[]const u8 = null,
-        status: ?[]const u8 = null,
+        id: ?common.Nullable([]const u8) = null,
+        status: ?common.Nullable([]const u8) = null,
     };
 
     pub const DecisionInputCustomToolCall = struct {
@@ -318,9 +320,9 @@ pub const DecisionCreateParams = struct {
         input: []const u8,
         name: []const u8,
         @"type": []const u8 = "custom_tool_call",
-        id: ?[]const u8 = null,
-        namespace: ?[]const u8 = null,
-        status: ?[]const u8 = null,
+        id: ?common.Nullable([]const u8) = null,
+        namespace: ?common.Nullable([]const u8) = null,
+        status: ?common.Nullable([]const u8) = null,
     };
 
     pub const DecisionInputCustomToolCallOutput = struct {
@@ -328,8 +330,8 @@ pub const DecisionCreateParams = struct {
         /// Text evidence or an ordered list of text and image parts.
         output: std.json.Value,
         @"type": []const u8 = "custom_tool_call_output",
-        id: ?[]const u8 = null,
-        status: ?[]const u8 = null,
+        id: ?common.Nullable([]const u8) = null,
+        status: ?common.Nullable([]const u8) = null,
     };
 
     /// Estimate how likely it is that a statement about the input is true.
@@ -386,7 +388,7 @@ pub const DecisionCreateParams = struct {
         /// `explicit`, OpenAI does not create an implicit breakpoint and writes up to the
         /// latest four explicit breakpoints. If there are no explicit breakpoints, the
         /// request does not use prompt caching.
-        mode: ?[]const u8 = null,
+        mode: ?common.Nullable([]const u8) = null,
         /// The minimum lifetime applied to every implicit and explicit cache breakpoint
         /// written by the request. Defaults to `30m`, which is currently the only supported
         /// value. The backend may retain cache entries for longer.

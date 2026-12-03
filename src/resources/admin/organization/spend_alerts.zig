@@ -11,8 +11,7 @@ pub const SpendAlerts = struct {
 
     /// Creates an organization spend alert.
     pub fn create(self: SpendAlerts, params: Root.SpendAlertCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.OrganizationSpendAlert) {
-        const path = try self.client.gpa.dupe(u8, "/organization/spend_alerts");
-        defer self.client.gpa.free(path);
+        const path = "/organization/spend_alerts";
         const o = common.adminAuth(opts);
         return self.client.post(Root.OrganizationSpendAlert, path, params, o);
     }
@@ -34,8 +33,7 @@ pub const SpendAlerts = struct {
     }
 
     pub fn list(self: SpendAlerts, params: Root.SpendAlertListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.OrganizationSpendAlert)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/spend_alerts");
-        defer self.client.gpa.free(path);
+        const path = "/organization/spend_alerts";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -106,7 +104,7 @@ pub const SpendAlertCreateParams = struct {
         /// The notification channel type. Currently only `email` is supported.
         @"type": []const u8 = "email",
         /// Optional subject prefix for alert emails.
-        subject_prefix: ?[]const u8 = null,
+        subject_prefix: ?common.Nullable([]const u8) = null,
     };
 };
 
@@ -127,7 +125,7 @@ pub const SpendAlertUpdateParams = struct {
         /// The notification channel type. Currently only `email` is supported.
         @"type": []const u8 = "email",
         /// Optional subject prefix for alert emails.
-        subject_prefix: ?[]const u8 = null,
+        subject_prefix: ?common.Nullable([]const u8) = null,
     };
 };
 

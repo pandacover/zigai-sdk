@@ -150,7 +150,7 @@ pub const APIKeyUpdateParams = struct {
     scopes: ?[]const []const u8 = null,
     /// Body param: The monthly hard spend limit for this API key. Set to `null` to
     /// remove the limit.
-    spend_limit: ?Root.APIKeyUpdateParams.SpendLimit = null,
+    spend_limit: ?common.Nullable(Root.APIKeyUpdateParams.SpendLimit) = null,
 
     /// The monthly hard spend limit for this API key. Set to `null` to remove the
     /// limit.

@@ -12,8 +12,7 @@ pub const Invites = struct {
     /// Create an invite for a user to the organization. The invite must be accepted by
     /// the user before they have access to the organization.
     pub fn create(self: Invites, params: Root.InviteCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.Invite) {
-        const path = try self.client.gpa.dupe(u8, "/organization/invites");
-        defer self.client.gpa.free(path);
+        const path = "/organization/invites";
         const o = common.adminAuth(opts);
         return self.client.post(Root.Invite, path, params, o);
     }
@@ -27,8 +26,7 @@ pub const Invites = struct {
     }
 
     pub fn list(self: Invites, params: Root.InviteListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.Invite)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/invites");
-        defer self.client.gpa.free(path);
+        const path = "/organization/invites";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);

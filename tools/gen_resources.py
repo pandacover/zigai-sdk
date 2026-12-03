@@ -441,7 +441,7 @@ def lookup(f, scope, name):
     return None
 
 
-INT_NAME = re.compile(r'(_at$|^created$|^limit$|tokens$|^num_|_count$|^count$|^start_time$|^end_time$|^bucket_width$|^page_size$|requests$|^n_|^expires_in|_in_seconds$|^max_|^images$|^characters$|^http_status$|^status_codes$|_minutes$|^window_seconds$|version$)')
+INT_NAME = re.compile(r'(_at$|^created$|^limit$|tokens$|^num_|_count$|^count$|^start_time$|^end_time$|^bucket_width$|^page_size$|requests$|^n_|^expires_in|_in_seconds$|^images$|^characters$|^http_status$|^status_codes$)')
 
 
 def num_type(field):
@@ -454,6 +454,7 @@ class Gen:
     def __init__(self, f):
         self.f = f
         self.imports = {}  # zig alias -> path
+        self.params_ctx = False
 
     def ref_name(self, tf, decl):
         if tf is self.f:
@@ -561,6 +562,10 @@ class Gen:
             if cs == {'bool'}:
                 return 'bool', nullable
             if cs == {'obj'}:
+                if self.params_ctx:
+                    u = self.tagged_union(mem, f, scope, depth)
+                    if u:
+                        return u, nullable
                 return self.merged_struct(t, f, scope, depth), nullable
             # Uploadable or Array<Uploadable>
             if all(self.is_upload(m) for m in mem):
@@ -664,11 +669,48 @@ class Gen:
         lines.append(ind + '}')
         return '\n'.join(lines)
 
+    def tagged_union(self, mem, f, scope, depth):
+        """For request params: a union(enum) of named variant structs that
+        serializes as the active variant, so each keeps its `type` literal."""
+        refs = []
+        for m in mem:
+            if m[0] != 'ref':
+                return None
+            r = lookup(f, scope, m[1])
+            if not r or r[1]['kind'] != 'interface':
+                return None
+            refs.append((m[1].split('.')[-1], self.ref_name(r[0], r[1])))
+        names = [n for n, _ in refs]
+        words = [re.findall(r'[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+', n) for n in names]
+        pre = 0
+        while all(len(w) > pre + 1 for w in words) and len(set(w[pre] for w in words)) == 1:
+            pre += 1
+        tags = ['_'.join(x.lower() for x in w[pre:]) for w in words]
+        if len(set(tags)) != len(tags):
+            tags = [snake(n) for n in names]
+        ind = '    ' * (depth + 1)
+        lines = ['union(enum) {']
+        for tag, (_, ref) in zip(tags, refs):
+            lines.append(ind + '    %s: %s,' % (zid(tag), ref))
+        lines.append('')
+        lines.append(ind + '    pub fn jsonStringify(self: @This(), jw: anytype) !void {')
+        lines.append(ind + '        switch (self) {')
+        lines.append(ind + '            inline else => |v| try jw.write(v),')
+        lines.append(ind + '        }')
+        lines.append(ind + '    }')
+        lines.append(ind + '}')
+        return '\n'.join(lines)
+
     def field_type(self, m, f, scope, depth, force_optional=False, params=False):
         z, nullable = self.type_of(m['type'], f, scope, m['name'], depth)
         lit = m['type'][0] == 'lit'
         if lit and not force_optional and not m['opt'] and not nullable:
             return '%s = "%s"' % (z, m['type'][1])
+        if self.params_ctx and nullable and not force_optional:
+            # Lets callers tell "leave out" (null) from "send null" (.null).
+            if m['opt']:
+                return '?common.Nullable(%s) = null' % z
+            return 'common.Nullable(%s)' % z
         if m['opt'] or nullable or force_optional:
             return '?%s = null' % z
         return z
@@ -685,7 +727,7 @@ class Gen:
                 lines.append(ind + '    /// ' + dl if dl else ind + '    ///')
             z = self.field_type(m, mf, ms, depth + 1)
             # Give inline union structs a name so callers can refer to them.
-            hm = re.match(r'^(\??)((?:\[\]const )*)struct \{', z)
+            hm = re.match(r'^(\??)((?:\[\]const )*)(?:struct|union\(enum\)) \{', z)
             if qname and hm:
                 name = ''.join(w.capitalize() for w in m['name'].split('_')) or 'Item'
                 if hm.group(2):
@@ -693,7 +735,7 @@ class Gen:
                 while name in taken:
                     name += 'Variant'
                 taken.add(name)
-                st = z[len(hm.group(0)) - len('struct {'):]
+                st = z[len(hm.group(1)) + len(hm.group(2)):]
                 tail = ''
                 if st.endswith(' = null'):
                     st, tail = st[:-len(' = null')], ' = null'
@@ -713,13 +755,18 @@ PAGE_PARAMS = {
     'CursorPageParams': ['after', 'limit'],
     'ConversationCursorPageParams': ['after', 'limit'],
     'NextCursorPageParams': ['after', 'limit'],
-    'TokenPageParams': ['after', 'limit'],
+    'TokenPageParams': ['page', 'limit'],
 }
 
 
 def base_members(g, f, scope, e):
+    # Omit<X, 'a' | 'b'>: X's members minus the omitted keys.
+    if e[0] == 'ref' and e[1] == 'Omit' and len(e[2]) == 2:
+        k = e[2][1]
+        keys = [x[1] for x in (k[1] if k[0] == 'union' else [k]) if x[0] == 'lit']
+        return [x for x in base_members(g, f, scope, e[2][0]) if x[0]['name'] not in keys]
     if e[0] == 'ref' and e[1] in PAGE_PARAMS:
-        return [({'name': n, 'opt': True, 'type': ('ref', 'string' if n == 'after' else 'number', []), 'doc': []}, f, scope)
+        return [({'name': n, 'opt': True, 'type': ('ref', 'number' if n == 'limit' else 'string', []), 'doc': []}, f, scope)
                 for n in PAGE_PARAMS[e[1]]]
     if e[0] == 'ref':
         r = lookup(f, scope, e[1])
@@ -744,12 +791,6 @@ def camel_lower(n):
     return n[0].lower() + n[1:]
 
 
-def parse_class(f, d):
-    a, b = d['toks']
-    text_toks = f.toks[a:b]
-    # rebuild source span
-    # find class source text via regex on file source instead
-    return None
 
 
 def classes(f):
@@ -830,8 +871,6 @@ def parse_method(name, sig, ret, body, doc):
     m['admin'] = 'adminAPIKeyAuth' in body
     m['binary'] = '__binaryResponse' in body
     m['multipart'] = 'multipart' in body.lower()
-    m['has_query'] = re.search(r'\bquery\b', body) is not None and m['verb'] in ('get', 'getAPIList', 'delete')
-    m['has_body'] = re.search(r'\bbody\b', body) is not None
     m['method_override'] = re.search(r"method: '(\w+)'", body)
     pg = re.search(r'(\w+Page)<([\w.]+)>', body)
     m['page'] = pg.group(1) if pg else None
@@ -852,6 +891,12 @@ def doc_lines(doc, ind):
 
 
 EXCLUDE = {}  # (rel, qname) -> set(fields)
+QUERY_PARAMS = set()  # top-level params names sent as query strings
+
+
+def is_body_params(qname):
+    top = qname.split('.')[0]
+    return top.endswith('Params') and top not in QUERY_PARAMS
 
 
 def emit_file(f):
@@ -865,13 +910,18 @@ def emit_file(f):
                 r = lookup(f, [], m['param_type'])
                 if r:
                     EXCLUDE.setdefault((r[0].rel, r[1]['qname']), set()).update(set(m['path_vars']) & set(m['destructured']))
+                    if m['verb'] in ('get', 'delete') or (m['verb'] == 'getAPIList' and not m['method_override']):
+                        QUERY_PARAMS.add(r[1]['qname'].split('.')[0])
 
     def emit_decls(decls, scope, depth):
         res = []
         for d in decls:
+            if d['kind'] in ('interface', 'type'):
+                g.params_ctx = is_body_params(d['qname'])
             if d['kind'] == 'interface':
                 qn = d['qname']
                 children = emit_decls(d.get('children', []), qn.split('.'), depth + 1) if d.get('children') else []
+                g.params_ctx = is_body_params(qn)
                 mems = g.iface_members(f, d)
                 excl = EXCLUDE.get((f.rel, qn), set())
                 body = g.struct_body(mems, depth, children, exclude=excl, qname='Root.' + '.'.join(zid(x) for x in qn.split('.')))
@@ -881,9 +931,14 @@ def emit_file(f):
                 t = d['type']
                 c = g.classify(t, f, scope)
                 children = emit_decls(d.get('children', []), qn.split('.'), depth + 1) if d.get('children') else []
+                g.params_ctx = is_body_params(qn)
                 if c == 'obj' and children:
-                    # merged union with nested namespace decls
-                    z = g.merged_struct(t, f, scope, depth - 1)
+                    # union with nested namespace decls
+                    z = None
+                    if g.params_ctx and t[0] == 'union':
+                        z = g.tagged_union([m for m in t[1] if g.classify(m, f, scope) != 'null'], f, scope, depth - 1)
+                    if z is None:
+                        z = g.merged_struct(t, f, scope, depth - 1)
                     z = z[:-1].rstrip()
                     z = z.rstrip('}').rstrip() + '\n\n' + '\n\n'.join(children) + '\n' + '    ' * depth + '}'
                 else:
@@ -966,9 +1021,9 @@ def emit_class(g, f, c):
         tmpl = re.sub(r'\$\{\w+\}', '{}', m['path'])
         if args:
             lines.append('        const path = try common.buildPath(self.client.gpa, "%s", .{ %s });' % (tmpl, ', '.join(args)))
+            lines.append('        defer self.client.gpa.free(path);')
         else:
-            lines.append('        const path = try self.client.gpa.dupe(u8, "%s");' % tmpl)
-        lines.append('        defer self.client.gpa.free(path);')
+            lines.append('        const path = "%s";' % tmpl)
         o = 'opts'
         if m['admin']:
             lines.append('        const o = common.adminAuth(opts);')

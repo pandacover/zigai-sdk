@@ -34,9 +34,9 @@ pub const ProjectRateLimit = struct {
     /// The identifier, which can be referenced in API endpoints.
     id: []const u8,
     /// The maximum requests per minute.
-    max_requests_per_1_minute: i64,
+    max_requests_per_1_minute: f64,
     /// The maximum tokens per minute.
-    max_tokens_per_1_minute: i64,
+    max_tokens_per_1_minute: f64,
     /// The model this rate limit applies to.
     model: []const u8,
     /// The object type, which is always `project.rate_limit`
@@ -44,11 +44,11 @@ pub const ProjectRateLimit = struct {
     /// The maximum batch input tokens per day. Only present for relevant models.
     batch_1_day_max_input_tokens: ?i64 = null,
     /// The maximum audio megabytes per minute. Only present for relevant models.
-    max_audio_megabytes_per_1_minute: ?i64 = null,
+    max_audio_megabytes_per_1_minute: ?f64 = null,
     /// The maximum images per minute. Only present for relevant models.
-    max_images_per_1_minute: ?i64 = null,
+    max_images_per_1_minute: ?f64 = null,
     /// The maximum requests per day. Only present for relevant models.
-    max_requests_per_1_day: ?i64 = null,
+    max_requests_per_1_day: ?f64 = null,
 };
 
 pub const RateLimitListRateLimitsParams = struct {
@@ -67,13 +67,13 @@ pub const RateLimitUpdateRateLimitParams = struct {
     batch_1_day_max_input_tokens: ?i64 = null,
     /// Body param: The maximum audio megabytes per minute. Only relevant for certain
     /// models.
-    max_audio_megabytes_per_1_minute: ?i64 = null,
+    max_audio_megabytes_per_1_minute: ?f64 = null,
     /// Body param: The maximum images per minute. Only relevant for certain models.
-    max_images_per_1_minute: ?i64 = null,
+    max_images_per_1_minute: ?f64 = null,
     /// Body param: The maximum requests per day. Only relevant for certain models.
-    max_requests_per_1_day: ?i64 = null,
+    max_requests_per_1_day: ?f64 = null,
     /// Body param: The maximum requests per minute.
-    max_requests_per_1_minute: ?i64 = null,
+    max_requests_per_1_minute: ?f64 = null,
     /// Body param: The maximum tokens per minute.
-    max_tokens_per_1_minute: ?i64 = null,
+    max_tokens_per_1_minute: ?f64 = null,
 };

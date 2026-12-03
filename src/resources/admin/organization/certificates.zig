@@ -14,8 +14,7 @@ pub const Certificates = struct {
     ///
     /// Organizations can upload up to 50 certificates.
     pub fn create(self: Certificates, params: Root.CertificateCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.Certificate) {
-        const path = try self.client.gpa.dupe(u8, "/organization/certificates");
-        defer self.client.gpa.free(path);
+        const path = "/organization/certificates";
         const o = common.adminAuth(opts);
         return self.client.post(Root.Certificate, path, params, o);
     }
@@ -38,8 +37,7 @@ pub const Certificates = struct {
     }
 
     pub fn list(self: Certificates, params: Root.CertificateListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.CertificateListResponse)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/certificates");
-        defer self.client.gpa.free(path);
+        const path = "/organization/certificates";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -60,8 +58,7 @@ pub const Certificates = struct {
     ///
     /// You can atomically and idempotently activate up to 10 certificates at a time.
     pub fn activate(self: Certificates, params: Root.CertificateActivateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.CertificateActivateResponse)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/certificates/activate");
-        defer self.client.gpa.free(path);
+        const path = "/organization/certificates/activate";
         const o = common.adminAuth(opts);
         return self.client.post(common.List(Root.CertificateActivateResponse), path, params, o);
     }
@@ -70,8 +67,7 @@ pub const Certificates = struct {
     ///
     /// You can atomically and idempotently deactivate up to 10 certificates at a time.
     pub fn deactivate(self: Certificates, params: Root.CertificateDeactivateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.CertificateDeactivateResponse)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/certificates/deactivate");
-        defer self.client.gpa.free(path);
+        const path = "/organization/certificates/deactivate";
         const o = common.adminAuth(opts);
         return self.client.post(common.List(Root.CertificateDeactivateResponse), path, params, o);
     }

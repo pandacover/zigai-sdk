@@ -272,7 +272,7 @@ test "decisions create" {
         .model = "gpt-6-luna",
         .input = .{ .string = "Buy cheap watches now!!!" },
         .questions = &.{
-            .{ .@"type" = "predicate", .name = "spam", .instructions = .{ .string = "Is this spam?" } },
+            .{ .predicate = .{ .name = "spam", .instructions = .{ .string = "Is this spam?" } } },
         },
     }, .{});
     defer res.deinit();
@@ -313,4 +313,72 @@ test "list nextCursor falls back to the last item id" {
     const items = [_]Item{.{ .id = "x" }};
     const page: resource_util.List(Item) = .{ .data = &items, .has_more = true };
     try testing.expectEqualStrings("x", page.nextCursor().?);
+}
+
+test "health alert rules page with the page cursor" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "{\"object\":\"list\",\"data\":[],\"has_more\":true,\"next\":\"tok_2\"}" });
+    var client = try adminClient(&mock);
+    defer client.deinit();
+    const page = try client.admin().organization().health().alertRules().list(.{ .page = "tok_1", .limit = 5 }, .{});
+    defer page.deinit();
+    try testing.expectEqualStrings("tok_2", page.value.nextCursor().?);
+    try testing.expectEqualStrings("https://api.openai.com/v1/organization/health/alert_rules?page=tok_1&limit=5", mock.requests.items[0].url);
+}
+
+test "lists whose params omit the base after still take a limit" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "{\"object\":\"list\",\"data\":[],\"has_more\":false}" });
+    var client = try adminClient(&mock);
+    defer client.deinit();
+    const page = try client.admin().organization().adminAPIKeys().list(.{ .limit = 3, .after = "key_9" }, .{});
+    defer page.deinit();
+    try testing.expectEqualStrings("https://api.openai.com/v1/organization/admin_api_keys?limit=3&after=key_9", mock.requests.items[0].url);
+}
+
+test "update params can send an explicit null" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = role_json });
+    var client = try adminClient(&mock);
+    defer client.deinit();
+    const role = try client.admin().organization().roles().update("role_1", .{
+        .description = .null,
+        .role_name = .{ .value = "Reader" },
+    }, .{});
+    defer role.deinit();
+    try testing.expectEqualStrings("{\"description\":null,\"role_name\":\"Reader\"}", mock.requests.items[0].body.?);
+}
+
+test "union params serialize the chosen variant with its type" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .status = 400, .body = "{\"error\":{\"message\":\"bad\"}}" });
+    var client = try adminClient(&mock);
+    defer client.deinit();
+    try testing.expectError(error.BadRequest, client.admin().organization().health().alertRules().create(.{
+        .name = "errors",
+        .condition = .{ .error_rate = .{ .threshold = 0.1, .window_seconds = 300 } },
+        .filters = .{ .value = .{ .models = .null } },
+    }, .{}));
+    try testing.expectEqualStrings(
+        \\{"condition":{"threshold":0.1,"type":"error_rate","window_seconds":300},"name":"errors","filters":{"models":null}}
+    , mock.requests.items[0].body.?);
+}
+
+test "a caller Authorization header replaces a missing key" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "{\"object\":\"list\",\"data\":[]}" });
+    var client = try Client.init(testing.allocator, testing.io, .{ .admin_api_key = "sk-admin", .transport = mock.transport() });
+    defer client.deinit();
+    const list = try client.models().list(.{ .extra_headers = &.{.{ .name = "authorization", .value = "Bearer proxy" }} });
+    defer list.deinit();
+    try testing.expectEqualStrings("Bearer proxy", mock.requests.items[0].header("Authorization").?);
+
+    const auth = (try client.authHeader(testing.allocator, .{ .auth = .admin_api_key })).?;
+    defer testing.allocator.free(auth);
+    try testing.expectEqualStrings("Bearer sk-admin", auth);
 }

@@ -21,8 +21,7 @@ pub const Groups = struct {
 
     /// Creates a new group in the organization.
     pub fn create(self: Groups, params: Root.GroupCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.Group) {
-        const path = try self.client.gpa.dupe(u8, "/organization/groups");
-        defer self.client.gpa.free(path);
+        const path = "/organization/groups";
         const o = common.adminAuth(opts);
         return self.client.post(Root.Group, path, params, o);
     }
@@ -44,8 +43,7 @@ pub const Groups = struct {
     }
 
     pub fn list(self: Groups, params: Root.GroupListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.Group)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/groups");
-        defer self.client.gpa.free(path);
+        const path = "/organization/groups";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);

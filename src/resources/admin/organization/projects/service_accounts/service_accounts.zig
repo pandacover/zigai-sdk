@@ -112,15 +112,15 @@ pub const ServiceAccountCreateParams = struct {
     /// The name of the service account being created.
     name: []const u8,
     /// Create the service account without default roles or an API key.
-    create_service_account_only: ?bool = null,
+    create_service_account_only: ?common.Nullable(bool) = null,
     /// Number of seconds until the initial API key expires. If omitted or null, the key
     /// does not expire unless the effective organization or project policy requires an
     /// expiration. When a policy sets a maximum lifetime, this value must be provided
     /// and must not exceed that limit. A non-null value cannot be used when
     /// `create_service_account_only` is true.
-    expires_in_seconds: ?i64 = null,
+    expires_in_seconds: ?common.Nullable(i64) = null,
     /// The monthly hard spend limit to set on the API key.
-    spend_limit: ?Root.ServiceAccountCreateParams.SpendLimit = null,
+    spend_limit: ?common.Nullable(Root.ServiceAccountCreateParams.SpendLimit) = null,
 
     /// The monthly hard spend limit to set on the API key.
     pub const SpendLimit = struct {

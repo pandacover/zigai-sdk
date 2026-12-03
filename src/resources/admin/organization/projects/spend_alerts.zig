@@ -106,7 +106,7 @@ pub const SpendAlertCreateParams = struct {
         /// The notification channel type. Currently only `email` is supported.
         @"type": []const u8 = "email",
         /// Optional subject prefix for alert emails.
-        subject_prefix: ?[]const u8 = null,
+        subject_prefix: ?common.Nullable([]const u8) = null,
     };
 };
 
@@ -130,7 +130,7 @@ pub const SpendAlertUpdateParams = struct {
         /// The notification channel type. Currently only `email` is supported.
         @"type": []const u8 = "email",
         /// Optional subject prefix for alert emails.
-        subject_prefix: ?[]const u8 = null,
+        subject_prefix: ?common.Nullable([]const u8) = null,
     };
 };
 

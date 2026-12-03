@@ -109,6 +109,8 @@ for (projects.value.data) |p| std.debug.print("{s}\n", .{p.id});
 // Pass `projects.value.nextCursor()` as `.after` to get the next page.
 ```
 
+In request params, a field that openai-node lets you set to `null` is a `?Nullable(T)`: leave it out, send `.null` to reset it, or send `.{ .value = x }`. A field that takes one of several object shapes is a tagged union, such as `.condition = .{ .error_rate = .{ .threshold = 0.1, .window_seconds = 300 } }`, and its `type` is filled in for you.
+
 The admin, skills, safety, decisions and content provenance modules are generated from openai-node's TypeScript sources by `tools/gen_resources.py`:
 
 ```sh

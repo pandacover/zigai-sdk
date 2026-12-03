@@ -10,7 +10,9 @@ const Client = @import("../Client.zig");
 
 /// A page of results from a list endpoint. Covers openai-node's `Page`,
 /// `CursorPage`, `ConversationCursorPage`, `NextCursorPage` and `TokenPage`.
-/// Pass `after` from `nextCursor()` to fetch the next page.
+/// To fetch the next page, pass `nextCursor()` as the list params' `after`
+/// field, or as `page` for lists whose params have a `page` field
+/// (openai-node's `TokenPage`, such as health alert rules).
 pub fn List(comptime T: type) type {
     return struct {
         object: []const u8 = "list",
@@ -35,6 +37,22 @@ pub fn List(comptime T: type) type {
                 return if (@typeInfo(@TypeOf(id)) == .optional) id else @as(?[]const u8, id);
             }
             return null;
+        }
+    };
+}
+
+/// A request field that can be left out (`null` on the outer optional) or
+/// sent as an explicit JSON `null` (`.null`), for example to reset a setting.
+pub fn Nullable(comptime T: type) type {
+    return union(enum) {
+        value: T,
+        null,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                .value => |v| try jw.write(v),
+                .null => try jw.write(null),
+            }
         }
     };
 }
@@ -90,6 +108,10 @@ fn appendQuery(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, key: []con
     switch (@typeInfo(T)) {
         .optional => if (value) |v| try appendQuery(gpa, out, first, key, v),
         .null, .void => {},
+        // Tagged unions (variants, `Nullable`) send their active payload.
+        .@"union" => switch (value) {
+            inline else => |v| try appendQuery(gpa, out, first, key, v),
+        },
         .@"struct" => |info| {
             if (@hasDecl(T, "jsonParse")) return; // maps are not sent as query params
             inline for (info.field_names) |name| {
@@ -200,9 +222,13 @@ pub fn postMultipart(comptime T: type, client: *Client, path: []const u8, params
 fn appendForm(gpa: Allocator, body: *std.ArrayList(u8), boundary: []const u8, key: []const u8, value: anytype) Allocator.Error!void {
     const T = @TypeOf(value);
     if (T == File) {
-        try body.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"; filename=\"{s}\"\r\nContent-Type: {s}\r\n\r\n", .{
-            boundary, key, value.filename, value.content_type orelse "application/octet-stream",
-        });
+        try body.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"", .{boundary});
+        try appendEscaped(gpa, body, key);
+        try body.appendSlice(gpa, "\"; filename=\"");
+        try appendEscaped(gpa, body, value.filename);
+        try body.appendSlice(gpa, "\"\r\nContent-Type: ");
+        try appendEscaped(gpa, body, value.content_type orelse "application/octet-stream");
+        try body.appendSlice(gpa, "\r\n\r\n");
         try body.appendSlice(gpa, value.data);
         try body.appendSlice(gpa, "\r\n");
         return;
@@ -210,6 +236,9 @@ fn appendForm(gpa: Allocator, body: *std.ArrayList(u8), boundary: []const u8, ke
     switch (@typeInfo(T)) {
         .optional => if (value) |v| try appendForm(gpa, body, boundary, key, v),
         .null, .void => {},
+        .@"union" => switch (value) {
+            inline else => |v| try appendForm(gpa, body, boundary, key, v),
+        },
         .@"struct" => |info| inline for (info.field_names) |name| {
             const sub = if (key.len == 0) name else try std.fmt.allocPrint(gpa, "{s}[{s}]", .{ key, name });
             defer if (key.len != 0) gpa.free(sub);
@@ -217,7 +246,9 @@ fn appendForm(gpa: Allocator, body: *std.ArrayList(u8), boundary: []const u8, ke
         },
         .pointer => |p| {
             if (p.size == .slice and p.child == u8) {
-                try body.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"\r\n\r\n{s}\r\n", .{ boundary, key, value });
+                try body.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"", .{boundary});
+                try appendEscaped(gpa, body, key);
+                try body.print(gpa, "\"\r\n\r\n{s}\r\n", .{value});
             } else if (p.size == .slice) {
                 const sub = try std.fmt.allocPrint(gpa, "{s}[]", .{key});
                 defer gpa.free(sub);
@@ -235,6 +266,17 @@ fn appendForm(gpa: Allocator, body: *std.ArrayList(u8), boundary: []const u8, ke
         },
         else => @compileError("multipart: unsupported type " ++ @typeName(T)),
     }
+}
+
+/// Escapes `"`, CR and LF in a multipart header value the way browsers and
+/// undici do for `FormData`, so a filename cannot break the part headers.
+fn appendEscaped(gpa: Allocator, body: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
+    for (s) |c| switch (c) {
+        '"' => try body.appendSlice(gpa, "%22"),
+        '\r' => try body.appendSlice(gpa, "%0D"),
+        '\n' => try body.appendSlice(gpa, "%0A"),
+        else => try body.append(gpa, c),
+    };
 }
 
 const testing = std.testing;
@@ -264,4 +306,21 @@ test "List.nextCursor" {
     try testing.expectEqualStrings("b", (List(Item){ .data = &items, .has_more = true }).nextCursor().?);
     try testing.expectEqualStrings("n", (List(Item){ .data = &items, .has_more = true, .next = "n" }).nextCursor().?);
     try testing.expect((List(Item){ .data = &items }).nextCursor() == null);
+}
+
+test "Nullable sends null or the value, and is left out when unset" {
+    const P = struct { a: ?Nullable([]const u8) = null, b: ?Nullable([]const u8) = null, c: ?Nullable(i64) = null };
+    const json = try Client.encodeJson(testing.allocator, P{ .a = .null, .c = .{ .value = 3 } });
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings("{\"a\":null,\"c\":3}", json);
+}
+
+test "multipart escapes quotes and newlines in headers" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try appendForm(testing.allocator, &body, "B", "", .{ .file = File{ .filename = "a\"b\r\nX: y.txt", .data = "d", .content_type = "text/plain\r\nX: z" } });
+    try testing.expectEqualStrings(
+        "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a%22b%0D%0AX: y.txt\"\r\nContent-Type: text/plain%0D%0AX: z\r\n\r\nd\r\n",
+        body.items,
+    );
 }

@@ -11,8 +11,7 @@ pub const Usage = struct {
 
     /// Get audio speeches usage details for the organization.
     pub fn audioSpeeches(self: Usage, params: Root.UsageAudioSpeechesParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageAudioSpeechesResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/audio_speeches");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/audio_speeches";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -21,8 +20,7 @@ pub const Usage = struct {
 
     /// Get audio transcriptions usage details for the organization.
     pub fn audioTranscriptions(self: Usage, params: Root.UsageAudioTranscriptionsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageAudioTranscriptionsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/audio_transcriptions");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/audio_transcriptions";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -31,8 +29,7 @@ pub const Usage = struct {
 
     /// Get code interpreter sessions usage details for the organization.
     pub fn codeInterpreterSessions(self: Usage, params: Root.UsageCodeInterpreterSessionsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageCodeInterpreterSessionsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/code_interpreter_sessions");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/code_interpreter_sessions";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -41,8 +38,7 @@ pub const Usage = struct {
 
     /// Get completions usage details for the organization.
     pub fn completions(self: Usage, params: Root.UsageCompletionsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageCompletionsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/completions");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/completions";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -51,8 +47,7 @@ pub const Usage = struct {
 
     /// Get costs details for the organization.
     pub fn costs(self: Usage, params: Root.UsageCostsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageCostsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/costs");
-        defer self.client.gpa.free(path);
+        const path = "/organization/costs";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -61,8 +56,7 @@ pub const Usage = struct {
 
     /// Get Decisions API usage details for the organization.
     pub fn decisions(self: Usage, params: Root.UsageDecisionsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageDecisionsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/decisions");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/decisions";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -71,8 +65,7 @@ pub const Usage = struct {
 
     /// Get embeddings usage details for the organization.
     pub fn embeddings(self: Usage, params: Root.UsageEmbeddingsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageEmbeddingsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/embeddings");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/embeddings";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -81,8 +74,7 @@ pub const Usage = struct {
 
     /// Get file search calls usage details for the organization.
     pub fn fileSearchCalls(self: Usage, params: Root.UsageFileSearchCallsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageFileSearchCallsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/file_search_calls");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/file_search_calls";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -91,8 +83,7 @@ pub const Usage = struct {
 
     /// Get images usage details for the organization.
     pub fn images(self: Usage, params: Root.UsageImagesParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageImagesResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/images");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/images";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -101,8 +92,7 @@ pub const Usage = struct {
 
     /// Get moderations usage details for the organization.
     pub fn moderations(self: Usage, params: Root.UsageModerationsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageModerationsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/moderations");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/moderations";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -111,8 +101,7 @@ pub const Usage = struct {
 
     /// Get vector stores usage details for the organization.
     pub fn vectorStores(self: Usage, params: Root.UsageVectorStoresParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageVectorStoresResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/vector_stores");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/vector_stores";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -121,8 +110,7 @@ pub const Usage = struct {
 
     /// Get web search calls usage details for the organization.
     pub fn webSearchCalls(self: Usage, params: Root.UsageWebSearchCallsParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.UsageWebSearchCallsResponse) {
-        const path = try self.client.gpa.dupe(u8, "/organization/usage/web_search_calls");
-        defer self.client.gpa.free(path);
+        const path = "/organization/usage/web_search_calls";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);

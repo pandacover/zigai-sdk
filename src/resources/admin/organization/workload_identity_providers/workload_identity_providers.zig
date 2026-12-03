@@ -16,8 +16,7 @@ pub const WorkloadIdentityProviders = struct {
 
     /// Register an OIDC provider for keyless project service-account authentication.
     pub fn create(self: WorkloadIdentityProviders, params: Root.WorkloadIdentityProviderCreateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.WorkloadIdentityProvider) {
-        const path = try self.client.gpa.dupe(u8, "/organization/workload_identity_providers");
-        defer self.client.gpa.free(path);
+        const path = "/organization/workload_identity_providers";
         const o = common.adminAuth(opts);
         return self.client.post(Root.WorkloadIdentityProvider, path, params, o);
     }
@@ -39,8 +38,7 @@ pub const WorkloadIdentityProviders = struct {
     }
 
     pub fn list(self: WorkloadIdentityProviders, params: Root.WorkloadIdentityProviderListParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(common.List(Root.WorkloadIdentityProvider)) {
-        const path = try self.client.gpa.dupe(u8, "/organization/workload_identity_providers");
-        defer self.client.gpa.free(path);
+        const path = "/organization/workload_identity_providers";
         const o = common.adminAuth(opts);
         const full = try common.withQuery(self.client.gpa, path, params);
         defer self.client.gpa.free(full);
@@ -110,10 +108,15 @@ pub const WorkloadIdentityProviderCreateParams = struct {
     enabled: ?bool = null,
     verification: ?Root.WorkloadIdentityProviderCreateParams.Verification = null,
 
-    pub const Verification = struct {
-        discovery_url: ?[]const u8 = null,
-        @"type": ?[]const u8 = null,
-        jwks: ?std.json.Value = null,
+    pub const Verification = union(enum) {
+        discovery: Root.WorkloadIdentityProviderCreateParams.Discovery,
+        uploaded_jwks: Root.WorkloadIdentityProviderCreateParams.UploadedJwks,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     pub const AttributeTransformation = struct {
@@ -122,7 +125,7 @@ pub const WorkloadIdentityProviderCreateParams = struct {
     };
 
     pub const Discovery = struct {
-        discovery_url: ?[]const u8 = null,
+        discovery_url: common.Nullable([]const u8),
         @"type": []const u8 = "discovery",
     };
 
@@ -135,16 +138,21 @@ pub const WorkloadIdentityProviderCreateParams = struct {
 pub const WorkloadIdentityProviderUpdateParams = struct {
     attribute_transformations: ?[]const Root.WorkloadIdentityProviderUpdateParams.AttributeTransformation = null,
     audience: ?[]const u8 = null,
-    description: ?[]const u8 = null,
+    description: ?common.Nullable([]const u8) = null,
     enabled: ?bool = null,
     issuer: ?[]const u8 = null,
     name: ?[]const u8 = null,
     verification: ?Root.WorkloadIdentityProviderUpdateParams.Verification = null,
 
-    pub const Verification = struct {
-        discovery_url: ?[]const u8 = null,
-        @"type": ?[]const u8 = null,
-        jwks: ?std.json.Value = null,
+    pub const Verification = union(enum) {
+        discovery_verification_param: Root.WorkloadIdentityProviderUpdateParams.DiscoveryVerificationParam,
+        uploaded_jwks_verification_param: Root.WorkloadIdentityProviderUpdateParams.UploadedJwksVerificationParam,
+
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            switch (self) {
+                inline else => |v| try jw.write(v),
+            }
+        }
     };
 
     pub const AttributeTransformation = struct {
@@ -153,7 +161,7 @@ pub const WorkloadIdentityProviderUpdateParams = struct {
     };
 
     pub const DiscoveryVerificationParam = struct {
-        discovery_url: ?[]const u8 = null,
+        discovery_url: common.Nullable([]const u8),
         @"type": []const u8 = "discovery",
     };
 

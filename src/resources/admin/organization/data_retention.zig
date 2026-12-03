@@ -11,16 +11,14 @@ pub const DataRetention = struct {
 
     /// Retrieves organization data retention controls.
     pub fn retrieve(self: DataRetention, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.OrganizationDataRetention) {
-        const path = try self.client.gpa.dupe(u8, "/organization/data_retention");
-        defer self.client.gpa.free(path);
+        const path = "/organization/data_retention";
         const o = common.adminAuth(opts);
         return self.client.request(Root.OrganizationDataRetention, .GET, path, null, o);
     }
 
     /// Updates organization data retention controls.
     pub fn update(self: DataRetention, params: Root.DataRetentionUpdateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Root.OrganizationDataRetention) {
-        const path = try self.client.gpa.dupe(u8, "/organization/data_retention");
-        defer self.client.gpa.free(path);
+        const path = "/organization/data_retention";
         const o = common.adminAuth(opts);
         return self.client.post(Root.OrganizationDataRetention, path, params, o);
     }

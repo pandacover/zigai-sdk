@@ -157,12 +157,8 @@ pub fn send(
     const url = try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ self.base_url, path });
     defer self.gpa.free(url);
 
-    const key = switch (opts.auth) {
-        .api_key => self.api_key,
-        .admin_api_key => self.admin_api_key,
-    } orelse return error.MissingApiKey;
-    const auth = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{key});
-    defer self.gpa.free(auth);
+    const auth = try self.authHeader(self.gpa, opts);
+    defer if (auth) |a| self.gpa.free(a);
 
     const max_retries = opts.max_retries orelse self.max_retries;
     var retries_remaining = max_retries;
@@ -174,8 +170,8 @@ pub fn send(
     while (true) {
         headers.clearRetainingCapacity();
         const retry_count = std.fmt.bufPrint(&retry_count_buf, "{d}", .{max_retries - retries_remaining}) catch unreachable;
+        if (auth) |a| try headers.append(self.gpa, .{ .name = "Authorization", .value = a });
         try headers.appendSlice(self.gpa, &.{
-            .{ .name = "Authorization", .value = auth },
             .{ .name = "Accept", .value = "application/json" },
             .{ .name = "User-Agent", .value = "zigai-sdk/" ++ version },
             .{ .name = "X-Stainless-Retry-Count", .value = retry_count },
@@ -229,6 +225,26 @@ pub fn send(
         }
         return errors.fromStatus(res.status);
     }
+}
+
+/// Returns the `Authorization` value ("Bearer <key>") for `opts.auth`, owned
+/// by the caller. Returns null when the caller set its own `Authorization`
+/// or `api-key` header in `default_headers` or `opts.extra_headers`, like
+/// openai-node's `validateHeaders`. Fails with `MissingApiKey` otherwise
+/// when the chosen key is not set.
+pub fn authHeader(self: *const Client, gpa: Allocator, opts: RequestOptions) Error!?[]u8 {
+    const key = switch (opts.auth) {
+        .api_key => self.api_key,
+        .admin_api_key => self.admin_api_key,
+    } orelse {
+        for ([_][]const std.http.Header{ self.default_headers, opts.extra_headers }) |list| {
+            for (list) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "authorization") or std.ascii.eqlIgnoreCase(h.name, "api-key")) return null;
+            }
+        }
+        return error.MissingApiKey;
+    };
+    return try std.fmt.allocPrint(gpa, "Bearer {s}", .{key});
 }
 
 /// Sends a request and parses the JSON response body into `T`.
