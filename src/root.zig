@@ -50,6 +50,10 @@ pub const uploads = @import("resources/uploads.zig");
 pub const images = @import("resources/images.zig");
 pub const audio = @import("resources/audio.zig");
 pub const videos = @import("resources/videos.zig");
+pub const vector_stores = @import("resources/vector_stores.zig");
+pub const containers = @import("resources/containers.zig");
+pub const conversations = @import("resources/conversations.zig");
+pub const beta = @import("resources/beta.zig");
 
 test {
     _ = @import("resources/tests/compile_all.zig");

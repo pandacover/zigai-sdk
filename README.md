@@ -24,6 +24,10 @@ Requires Zig 0.17.1 or newer.
 | `client.images.generate / edit / createVariation` (with `stream: true`) | `zigai.images.Images`, plus `.generateStream()` / `.editStream()` |
 | `client.audio.speech / transcriptions / translations / voices / voiceConsents` | `zigai.audio.Audio` |
 | `client.videos.*` (create, retrieve, list, delete, downloadContent, edit, extend, remix, characters) | `zigai.videos.Videos` |
+| `client.vectorStores` (+ `.files`, `.fileBatches`, `.search`, poll helpers) | `zigai.vector_stores.VectorStores{ .client = &client }` |
+| `client.containers` (+ `.files`, `.files.content`) | `zigai.containers.Containers{ .client = &client }` |
+| `client.conversations` (+ `.items`) | `zigai.conversations.Conversations{ .client = &client }` |
+| `client.beta.assistants`, `client.beta.threads` (+ `.messages`, `.runs`, `.runs.steps`, streaming and poll helpers) | `zigai.beta.Beta{ .client = &client }` |
 | Auto retries (2 by default) on 408, 409, 429, 5xx and connection errors, with `retry-after`, `retry-after-ms`, `x-should-retry` and exponential backoff with jitter | Same, in `retry.zig` |
 | `BadRequestError`, `AuthenticationError`, `RateLimitError`... | `error.BadRequest`, `error.Authentication`, `error.RateLimit`... plus `ErrorInfo` for message, type, code, param and request id |
 | `Stream<T>` over server-sent events | `sse.Stream(T)` |
@@ -221,6 +225,8 @@ zig build run-responses
 zig build run-embeddings
 zig build run-models
 zig build run-chatgpt_sign_in   # no API key needed
+zig build run-assistants
+zig build run-vector_stores -- file_abc123 "query"
 ```
 
 ### Admin API
@@ -251,4 +257,4 @@ zig build test
 
 ## Not yet ported
 
-The other API resources (files, audio, images, batches, fine-tuning, vector stores, assistants, realtime, webhook endpoints).
+Assistant streams give typed events (use `appendText` to rebuild message text) but not openai-node's snapshot helpers like `finalRun()` and `finalMessages()`. Container file uploads from raw bytes and vector store `upload` helpers are not wired to `multipart.zig` yet; today they take a `file_id` from the Files API.
