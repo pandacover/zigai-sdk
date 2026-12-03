@@ -115,15 +115,18 @@ pub const StdTransport = struct {
 
         if (req.body) |body| {
             state.req.transfer_encoding = .{ .content_length = body.len };
-            var bw = state.req.sendBodyUnflushed(&.{}) catch return error.ApiConnection;
-            bw.writer.writeAll(body) catch return error.ApiConnection;
-            bw.end() catch return error.ApiConnection;
-            state.req.connection.?.flush() catch return error.ApiConnection;
+            var bw = state.req.sendBodyUnflushed(&.{}) catch return ioErr(&state.req);
+            bw.writer.writeAll(body) catch return ioErr(&state.req);
+            bw.end() catch return ioErr(&state.req);
+            state.req.connection.?.flush() catch return ioErr(&state.req);
         } else {
-            state.req.sendBodiless() catch return error.ApiConnection;
+            state.req.sendBodiless() catch return ioErr(&state.req);
         }
 
-        state.res = state.req.receiveHead(&.{}) catch |err| return mapErr(err);
+        state.res = state.req.receiveHead(&.{}) catch |err| return switch (err) {
+            error.ReadFailed, error.WriteFailed => ioErr(&state.req),
+            else => mapErr(err),
+        };
 
         // Header strings are invalidated once the body reader is created.
         var headers: std.ArrayList(std.http.Header) = .empty;
@@ -141,6 +144,15 @@ pub const StdTransport = struct {
             .close_fn = close,
         };
         return &state.response;
+    }
+
+    /// Reader and writer failures hide the cause. Surface cancelation (for
+    /// example a request timeout) so callers can tell it apart.
+    fn ioErr(req: *std.http.Client.Request) SendError {
+        const conn = req.connection orelse return error.ApiConnection;
+        if (conn.stream_reader.err) |e| if (e == error.Canceled) return error.Canceled;
+        if (conn.stream_writer.err) |e| if (e == error.Canceled) return error.Canceled;
+        return error.ApiConnection;
     }
 
     fn mapErr(err: anyerror) SendError {
@@ -166,6 +178,8 @@ pub const StdTransport = struct {
 /// records every request it receives.
 pub const MockTransport = struct {
     gpa: Allocator,
+    /// Needed only for replies with `delay_ms`.
+    io: ?Io = null,
     replies: std.ArrayList(Reply) = .empty,
     next_reply: usize = 0,
     requests: std.ArrayList(Recorded) = .empty,
@@ -176,6 +190,8 @@ pub const MockTransport = struct {
         body: []const u8 = "",
         /// Fail with this error instead of replying, e.g. `error.ApiConnection`.
         fail: ?SendError = null,
+        /// Wait this long before replying (needs `io`). Cancelable.
+        delay_ms: u64 = 0,
     };
 
     pub const Recorded = struct {
@@ -233,6 +249,7 @@ pub const MockTransport = struct {
         if (self.next_reply >= self.replies.items.len) @panic("MockTransport: no reply queued");
         const r = self.replies.items[self.next_reply];
         self.next_reply += 1;
+        if (r.delay_ms > 0) try self.io.?.sleep(.fromMilliseconds(@intCast(r.delay_ms)), .awake);
         if (r.fail) |err| return err;
 
         const state = try gpa.create(State);
@@ -359,4 +376,38 @@ test "StdTransport maps a bad URL to InvalidUrl" {
     defer st.deinit();
     try testing.expectError(error.InvalidUrl, st.transport().send(.{ .method = .GET, .url = "not a url", .headers = &.{} }));
     try testing.expectError(error.InvalidUrl, st.transport().send(.{ .method = .GET, .url = "ftp://example.com/x", .headers = &.{} }));
+}
+
+/// Accepts one connection and holds it open without replying until `done`.
+fn serveSilently(server: *Io.net.Server, done: *std.atomic.Value(bool)) void {
+    const io = testing.io;
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    while (!done.load(.acquire)) io.sleep(.fromMilliseconds(5), .awake) catch return;
+}
+
+test "StdTransport send can be canceled while waiting for a response" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    var done: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, serveSilently, .{ &server, &done });
+    defer {
+        done.store(true, .release);
+        thread.join();
+    }
+
+    var st: StdTransport = .init(testing.allocator, io);
+    defer st.deinit();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/slow", .{port});
+    defer testing.allocator.free(url);
+
+    var fut = try io.concurrent(Transport.send, .{ st.transport(), Request{ .method = .GET, .url = url, .headers = &.{} } });
+    try io.sleep(.fromMilliseconds(50), .awake);
+    if (fut.cancel(io)) |res| {
+        res.close();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.Canceled, err);
 }

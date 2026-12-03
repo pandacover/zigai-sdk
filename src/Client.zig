@@ -16,11 +16,15 @@ const sse = @import("sse.zig");
 const pagination = @import("pagination.zig");
 const query = @import("query.zig");
 const multipart = @import("multipart.zig");
+const log = @import("log.zig");
 
 pub const version = "0.1.0";
 pub const default_base_url = "https://api.openai.com/v1";
-/// Largest non-streaming response body we will buffer.
+/// Largest single JSON string value (e.g. base64 image data) we accept in
+/// a non-streaming response. The body itself is parsed as it arrives.
 pub const max_body_len = 64 * 1024 * 1024;
+/// Same default as openai-node: 10 minutes.
+pub const default_timeout_ms: u64 = 10 * 60 * 1000;
 
 pub const Options = struct {
     /// Defaults to `OPENAI_API_KEY` when using `initFromEnv`.
@@ -37,6 +41,17 @@ pub const Options = struct {
     default_headers: []const std.http.Header = &.{},
     /// Custom HTTP layer. Defaults to `std.http.Client`.
     transport: ?transport_mod.Transport = null,
+    /// How long to wait for response headers on each attempt, in ms. A
+    /// timeout fails the attempt with `error.Timeout`, which is retried.
+    /// 0 waits forever. Streaming bodies are not limited once they start.
+    timeout_ms: u64 = default_timeout_ms,
+    /// Env: `OPENAI_LOG`. Same `warn` default as openai-node.
+    log_level: ?log.Level = null,
+    /// Where log messages go. Defaults to `std.log` with scope `.zigai`.
+    logger: log.Logger = .default,
+    /// Used by `webhooks.verifySignature`/`unwrap` when no secret is given.
+    /// Env: `OPENAI_WEBHOOK_SECRET`.
+    webhook_secret: ?[]const u8 = null,
 };
 
 /// Per-request overrides, like openai-node's `RequestOptions`.
@@ -45,6 +60,47 @@ pub const RequestOptions = struct {
     extra_headers: []const std.http.Header = &.{},
     /// Filled with details when the request fails with an API error.
     error_info: ?*errors.ErrorInfo = null,
+    /// Overrides `Options.timeout_ms` for this request.
+    timeout_ms: ?u64 = null,
+    /// Filled with the raw status and headers of the successful response,
+    /// like openai-node's `.withResponse()`.
+    response_info: ?*ResponseInfo = null,
+};
+
+/// Status and headers of a successful response. Owns its strings; call
+/// `deinit`. Get the raw body itself with `Client.send`.
+pub const ResponseInfo = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    status: u16 = 0,
+    headers: []const std.http.Header = &.{},
+    /// Value of the `x-request-id` header.
+    request_id: ?[]const u8 = null,
+
+    pub fn deinit(self: *ResponseInfo) void {
+        if (self.arena) |*a| a.deinit();
+        self.* = .{};
+    }
+
+    /// Case-insensitive header lookup.
+    pub fn header(self: *const ResponseInfo, name: []const u8) ?[]const u8 {
+        for (self.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
+    }
+
+    fn set(self: *ResponseInfo, gpa: Allocator, res: *const transport_mod.Response) Allocator.Error!void {
+        self.deinit();
+        self.arena = .init(gpa);
+        const a = self.arena.?.allocator();
+        const headers = try a.alloc(std.http.Header, res.headers.len);
+        for (res.headers, headers) |src, *dst| {
+            dst.* = .{ .name = try a.dupe(u8, src.name), .value = try a.dupe(u8, src.value) };
+        }
+        self.status = res.status;
+        self.headers = headers;
+        self.request_id = self.header("x-request-id");
+    }
 };
 
 pub const Error = errors.Error || Allocator.Error || Io.Cancelable;
@@ -57,6 +113,10 @@ project: ?[]const u8,
 base_url: []const u8,
 max_retries: u32,
 default_headers: []const std.http.Header,
+timeout_ms: u64,
+log_level: log.Level,
+logger: log.Logger,
+webhook_secret: ?[]const u8,
 transport: transport_mod.Transport,
 std_transport: ?*transport_mod.StdTransport,
 
@@ -79,13 +139,18 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
         .base_url = std.mem.trimEnd(u8, options.base_url orelse default_base_url, "/"),
         .max_retries = options.max_retries,
         .default_headers = options.default_headers,
+        .timeout_ms = options.timeout_ms,
+        .log_level = options.log_level orelse .warn,
+        .logger = options.logger,
+        .webhook_secret = options.webhook_secret,
         .transport = t,
         .std_transport = std_transport,
     };
 }
 
 /// Like `init`, but fills unset options from `OPENAI_API_KEY`,
-/// `OPENAI_BASE_URL`, `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID`.
+/// `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_LOG` and
+/// `OPENAI_WEBHOOK_SECRET`.
 /// The returned client borrows strings from `env`.
 pub fn initFromEnv(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options) Error!Client {
     var o = options;
@@ -93,7 +158,15 @@ pub fn initFromEnv(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, 
     if (o.base_url == null) o.base_url = env.get("OPENAI_BASE_URL");
     if (o.organization == null) o.organization = env.get("OPENAI_ORG_ID");
     if (o.project == null) o.project = env.get("OPENAI_PROJECT_ID");
-    return init(gpa, io, o);
+    if (o.webhook_secret == null) o.webhook_secret = env.get("OPENAI_WEBHOOK_SECRET");
+    var bad_log_env: ?[]const u8 = null;
+    if (o.log_level == null) if (env.get("OPENAI_LOG")) |v| {
+        o.log_level = log.Level.parse(v);
+        if (o.log_level == null) bad_log_env = v;
+    };
+    var client = try init(gpa, io, o);
+    if (bad_log_env) |v| client.logf(.warn, "OPENAI_LOG has unknown value \"{s}\"; expected off, error, warn, info or debug", .{v});
+    return client;
 }
 
 pub fn deinit(self: *Client) void {
@@ -137,15 +210,23 @@ pub fn send(
     defer self.gpa.free(auth);
 
     const max_retries = opts.max_retries orelse self.max_retries;
+    const timeout_ms = opts.timeout_ms orelse self.timeout_ms;
     var retries_remaining = max_retries;
 
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(self.gpa);
     var retry_count_buf: [16]u8 = undefined;
 
+    // Not an API request id, just for correlating local log lines.
+    var log_id_bytes: [3]u8 = undefined;
+    self.io.random(&log_id_bytes);
+    const log_id = std.fmt.bytesToHex(log_id_bytes, .lower);
+    const m = @tagName(method);
+
     while (true) {
         headers.clearRetainingCapacity();
-        const retry_count = std.fmt.bufPrint(&retry_count_buf, "{d}", .{max_retries - retries_remaining}) catch unreachable;
+        const attempt = max_retries - retries_remaining;
+        const retry_count = std.fmt.bufPrint(&retry_count_buf, "{d}", .{attempt}) catch unreachable;
         try headers.appendSlice(self.gpa, &.{
             .{ .name = "Authorization", .value = auth },
             .{ .name = "Accept", .value = "application/json" },
@@ -158,27 +239,43 @@ pub fn send(
         try appendOverriding(self.gpa, &headers, self.default_headers);
         try appendOverriding(self.gpa, &headers, opts.extra_headers);
 
-        const res = self.transport.send(.{
+        self.logf(.debug, "[log_{s}] sending request {s} {s} (attempt {d})", .{ &log_id, m, url, attempt + 1 });
+        const start = Io.Timestamp.now(self.io, .awake);
+
+        const res = self.sendTimed(.{
             .method = method,
             .url = url,
             .headers = headers.items,
             .body = body,
-        }) catch |err| switch (err) {
-            error.ApiConnection => {
+        }, timeout_ms) catch |err| switch (err) {
+            error.ApiConnection, error.Timeout => {
+                const what = if (err == error.Timeout) "timed out" else "failed";
                 if (retries_remaining > 0) {
+                    self.logf(.info, "[log_{s}] connection {s} - retrying, {d} attempts remaining", .{ &log_id, what, retries_remaining });
                     try self.sleepMs(self.retryDelayMs(&.{}, retries_remaining, max_retries));
                     retries_remaining -= 1;
                     continue;
                 }
+                self.logf(.info, "[log_{s}] connection {s} - error; no more retries left", .{ &log_id, what });
                 if (opts.error_info) |info| try info.set(self.gpa, null, "", null);
-                return error.ApiConnection;
+                return err;
             },
             else => |e| return e,
         };
+        const elapsed_ms = start.untilNow(self.io, .awake).toMilliseconds();
 
-        if (res.status >= 200 and res.status < 300) return res;
+        if (res.status >= 200 and res.status < 300) {
+            self.logf(.info, "[log_{s}] {s} {s} succeeded with status {d} in {d}ms", .{ &log_id, m, url, res.status, elapsed_ms });
+            if (opts.response_info) |info| info.set(self.gpa, res) catch |err| {
+                res.close();
+                return err;
+            };
+            return res;
+        }
 
-        if (retries_remaining > 0 and retry.shouldRetry(res.status, res.headers)) {
+        const should_retry = retry.shouldRetry(res.status, res.headers);
+        if (retries_remaining > 0 and should_retry) {
+            self.logf(.info, "[log_{s}] {s} {s} failed with status {d} in {d}ms - retrying, {d} attempts remaining", .{ &log_id, m, url, res.status, elapsed_ms, retries_remaining });
             const delay = self.retryDelayMs(res.headers, retries_remaining, max_retries);
             // Drain the (small) error body so the connection can be reused.
             _ = res.body.discardRemaining() catch {};
@@ -187,6 +284,9 @@ pub fn send(
             retries_remaining -= 1;
             continue;
         }
+        self.logf(.info, "[log_{s}] {s} {s} failed with status {d} in {d}ms - {s}", .{
+            &log_id, m, url, res.status, elapsed_ms, if (should_retry) "error; no more retries left" else "error; not retryable",
+        });
 
         defer res.close();
         // Always read the body: it fills ErrorInfo and lets the connection
@@ -203,6 +303,48 @@ pub fn send(
     }
 }
 
+const TimedSendError = transport_mod.SendError || error{Timeout};
+
+/// Sends one attempt, failing with `error.Timeout` if the response head
+/// does not arrive within `timeout_ms` (0 = no limit). The transport call
+/// runs as a concurrent task that is canceled on timeout. When the `Io`
+/// cannot run tasks concurrently, the request is sent without a timeout.
+fn sendTimed(self: *Client, req: transport_mod.Request, timeout_ms: u64) TimedSendError!*transport_mod.Response {
+    if (timeout_ms == 0) return self.transport.send(req);
+    const io = self.io;
+    const Result = union(enum) {
+        sent: transport_mod.SendError!*transport_mod.Response,
+        timer: Io.Cancelable!void,
+    };
+    var buf: [2]Result = undefined;
+    var sel: Io.Select(Result) = .init(io, &buf);
+    sel.concurrent(.sent, transport_mod.Transport.send, .{ self.transport, req }) catch
+        return self.transport.send(req);
+    // If the timer cannot start, we still wait for the send itself.
+    sel.concurrent(.timer, Io.sleep, .{ io, .fromMilliseconds(@intCast(@min(timeout_ms, std.math.maxInt(i63)))), .awake }) catch {};
+
+    const first = sel.await() catch |err| {
+        drainSelect(&sel);
+        return err;
+    };
+    drainSelect(&sel);
+    return switch (first) {
+        .sent => |r| r,
+        .timer => |r| {
+            try r;
+            return error.Timeout;
+        },
+    };
+}
+
+/// Cancels the select's other task and closes any response it produced.
+fn drainSelect(sel: anytype) void {
+    while (sel.cancel()) |other| switch (other) {
+        .sent => |r| if (r) |res| res.close() else |_| {},
+        .timer => {},
+    };
+}
+
 /// Sends a request and parses the JSON response body into `T`.
 pub fn request(
     self: *Client,
@@ -214,17 +356,21 @@ pub fn request(
 ) Error!std.json.Parsed(T) {
     const res = try self.send(method, path, body, opts);
     defer res.close();
-    const bytes = res.readAll(self.gpa, max_body_len) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.StreamTooLong => return error.InvalidResponse,
-        error.ReadFailed => return error.ApiConnection,
-    };
-    defer self.gpa.free(bytes);
-    return std.json.parseFromSlice(T, self.gpa, bytes, .{
+    return parseBody(T, self.gpa, res.body);
+}
+
+/// Parses JSON straight from `reader` as it arrives, without buffering the
+/// whole body first, like openai-node's streamed `response.json()`.
+pub fn parseBody(comptime T: type, gpa: Allocator, reader: *Io.Reader) Error!std.json.Parsed(T) {
+    var json_reader: std.json.Reader = .init(gpa, reader);
+    defer json_reader.deinit();
+    return std.json.parseFromTokenSource(T, gpa, &json_reader, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
+        .max_value_len = max_body_len,
     }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.ReadFailed => error.ApiConnection,
         else => error.InvalidResponse,
     };
 }
@@ -312,6 +458,18 @@ pub fn pathSegment(gpa: Allocator, segment: []const u8) error{ OutOfMemory, Inva
         }
     }
     return out.toOwnedSlice(gpa);
+}
+
+/// Formats and logs a message if `level` passes `self.log_level`. Long
+/// messages are truncated.
+pub fn logf(self: *const Client, level: log.Level, comptime fmt: []const u8, args: anytype) void {
+    if (!self.log_level.enabled(level)) return;
+    var buf: [2048]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt, args) catch blk: {
+        @memcpy(buf[buf.len - 3 ..], "...");
+        break :blk buf[0..];
+    };
+    self.logger.log(level, msg);
 }
 
 fn retryDelayMs(self: *Client, headers: []const std.http.Header, retries_remaining: u32, max_retries: u32) u64 {
@@ -540,4 +698,128 @@ test "postMultipart sends a form with a file" {
     const tail = try std.fmt.allocPrint(testing.allocator, "--{s}--\r\n", .{boundary});
     defer testing.allocator.free(tail);
     try testing.expect(std.mem.endsWith(u8, req.body.?, tail));
+}
+
+test "send times out a slow attempt, retries, then succeeds" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    mock.io = testing.io;
+    try mock.reply(.{ .delay_ms = 5_000, .body = "{}" });
+    try mock.reply(.{ .body = "{}" });
+    var client = try testClient(&mock, .{ .timeout_ms = 20 });
+    defer client.deinit();
+    const start = Io.Timestamp.now(testing.io, .awake);
+    const res = try client.send(.GET, "/models", null, .{});
+    res.close();
+    try testing.expectEqual(@as(usize, 2), mock.requests.items.len);
+    // The slow reply was canceled, not waited out.
+    try testing.expect(start.untilNow(testing.io, .awake).toMilliseconds() < 4_000);
+}
+
+test "send returns Timeout when retries run out; per-request timeout wins" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    mock.io = testing.io;
+    try mock.reply(.{ .delay_ms = 5_000 });
+    try mock.reply(.{ .delay_ms = 50, .body = "{}" });
+    var client = try testClient(&mock, .{ .timeout_ms = 0 });
+    defer client.deinit();
+    var info: errors.ErrorInfo = .{};
+    defer info.deinit();
+    try testing.expectError(error.Timeout, client.send(.GET, "/a", null, .{ .timeout_ms = 10, .max_retries = 0, .error_info = &info }));
+    try testing.expectEqual(@as(?u16, null), info.status);
+    // timeout_ms = 0 on the client means no limit.
+    const res = try client.send(.GET, "/b", null, .{});
+    res.close();
+}
+
+test "response_info captures status and headers" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .status = 201, .headers = &.{
+        .{ .name = "x-request-id", .value = "req_9" },
+        .{ .name = "openai-processing-ms", .value = "12" },
+    }, .body = "{\"id\":\"m\"}" });
+    var client = try testClient(&mock, .{});
+    defer client.deinit();
+    var ri: ResponseInfo = .{};
+    defer ri.deinit();
+    const Out = struct { id: []const u8 };
+    const parsed = try client.request(Out, .GET, "/models/m", null, .{ .response_info = &ri });
+    parsed.deinit();
+    try testing.expectEqual(@as(u16, 201), ri.status);
+    try testing.expectEqualStrings("req_9", ri.request_id.?);
+    try testing.expectEqualStrings("12", ri.header("OpenAI-Processing-Ms").?);
+}
+
+const TestLog = struct {
+    lines: std.ArrayList(u8) = .empty,
+    fn sink(ctx: ?*anyopaque, level: log.Level, msg: []const u8) void {
+        const self: *TestLog = @ptrCast(@alignCast(ctx.?));
+        self.lines.print(testing.allocator, "{s}: {s}\n", .{ @tagName(level), msg }) catch {};
+    }
+};
+
+test "logging follows log_level and never prints the API key" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .status = 500, .headers = &.{.{ .name = "retry-after-ms", .value = "1" }} });
+    try mock.reply(.{ .body = "{}" });
+    var tl: TestLog = .{};
+    defer tl.lines.deinit(testing.allocator);
+    var client = try testClient(&mock, .{ .api_key = "sk-secret", .log_level = .debug, .logger = .{ .context = &tl, .log_fn = TestLog.sink } });
+    defer client.deinit();
+    const res = try client.send(.GET, "/models", null, .{});
+    res.close();
+    const out = tl.lines.items;
+    try testing.expect(std.mem.find(u8, out, "sk-secret") == null);
+    try testing.expect(std.mem.find(u8, out, "debug: [log_") != null);
+    try testing.expect(std.mem.find(u8, out, "failed with status 500") != null);
+    try testing.expect(std.mem.find(u8, out, "retrying, 2 attempts remaining") != null);
+    try testing.expect(std.mem.find(u8, out, "succeeded with status 200") != null);
+
+    // Default level is warn: request lines are not logged.
+    tl.lines.clearRetainingCapacity();
+    try mock.reply(.{ .body = "{}" });
+    var quiet = try testClient(&mock, .{ .logger = .{ .context = &tl, .log_fn = TestLog.sink } });
+    defer quiet.deinit();
+    const res2 = try quiet.send(.GET, "/models", null, .{});
+    res2.close();
+    try testing.expectEqual(@as(usize, 0), tl.lines.items.len);
+}
+
+test "initFromEnv reads OPENAI_LOG and OPENAI_WEBHOOK_SECRET" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("OPENAI_API_KEY", "sk");
+    try env.put("OPENAI_LOG", "info");
+    try env.put("OPENAI_WEBHOOK_SECRET", "whsec_x");
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    var client = try initFromEnv(testing.allocator, testing.io, &env, .{ .transport = mock.transport() });
+    defer client.deinit();
+    try testing.expectEqual(log.Level.info, client.log_level);
+    try testing.expectEqualStrings("whsec_x", client.webhook_secret.?);
+    try testing.expectEqual(default_timeout_ms, client.timeout_ms);
+}
+
+test "request parses a large body from the stream" {
+    // One string value bigger than std.json's 4 MiB default limit.
+    const big_len = 5 * 1024 * 1024;
+    const body = try testing.allocator.alloc(u8, big_len + 20);
+    defer testing.allocator.free(body);
+    @memcpy(body[0..9], "{\"data\":\"");
+    @memset(body[9 .. 9 + big_len], 'a');
+    @memcpy(body[9 + big_len ..][0..2], "\"}");
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = body[0 .. big_len + 11] });
+    try mock.reply(.{ .body = "{\"data\":\"cut" });
+    var client = try testClient(&mock, .{});
+    defer client.deinit();
+    const Out = struct { data: []const u8 };
+    const parsed = try client.request(Out, .GET, "/x", null, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, big_len), parsed.value.data.len);
+    try testing.expectError(error.InvalidResponse, client.request(Out, .GET, "/x", null, .{}));
 }
