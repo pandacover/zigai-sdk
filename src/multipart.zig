@@ -40,14 +40,33 @@ pub const File = struct {
 };
 
 /// A form body ready to send. Call `deinit`.
+///
+/// The body is `parts` joined in order. File contents are borrowed, not
+/// copied, so the `File` data must outlive this value.
 pub const Encoded = struct {
-    body: []u8,
+    /// Owned buffer holding the part headers and text fields.
+    framing: []u8,
+    /// Slices of `framing` and of borrowed file data, in body order.
+    parts: [][]const u8,
     /// `multipart/form-data; boundary=...`
     content_type: []u8,
 
     pub fn deinit(self: Encoded, gpa: Allocator) void {
-        gpa.free(self.body);
+        gpa.free(self.framing);
+        gpa.free(self.parts);
         gpa.free(self.content_type);
+    }
+
+    /// Total body length in bytes.
+    pub fn len(self: Encoded) usize {
+        var n: usize = 0;
+        for (self.parts) |p| n += p.len;
+        return n;
+    }
+
+    /// Joins the parts into one owned buffer.
+    pub fn concat(self: Encoded, gpa: Allocator) Allocator.Error![]u8 {
+        return std.mem.concat(gpa, u8, self.parts);
     }
 };
 
@@ -55,7 +74,15 @@ pub const Encoded = struct {
 pub const Form = struct {
     gpa: Allocator,
     boundary: [boundary_len]u8,
-    body: std.ArrayList(u8) = .empty,
+    framing: std.ArrayList(u8) = .empty,
+    segments: std.ArrayList(Segment) = .empty,
+    /// Start of the framing bytes not yet covered by a segment.
+    pending: usize = 0,
+
+    const Segment = union(enum) {
+        framing: struct { start: usize, end: usize },
+        borrowed: []const u8,
+    };
 
     const boundary_prefix = "----zigai";
     const boundary_len = boundary_prefix.len + 32;
@@ -77,44 +104,70 @@ pub const Form = struct {
     }
 
     pub fn deinit(self: *Form) void {
-        self.body.deinit(self.gpa);
+        self.framing.deinit(self.gpa);
+        self.segments.deinit(self.gpa);
     }
 
     pub fn addField(self: *Form, name: []const u8, value: []const u8) Allocator.Error!void {
         try self.partHead(name, null, null);
-        try self.body.appendSlice(self.gpa, value);
-        try self.body.appendSlice(self.gpa, "\r\n");
+        try self.framing.appendSlice(self.gpa, value);
+        try self.framing.appendSlice(self.gpa, "\r\n");
     }
 
+    /// Adds a file part. `file.data` is borrowed until the result of
+    /// `finish` is freed.
     pub fn addFile(self: *Form, name: []const u8, file: File) Allocator.Error!void {
         try self.partHead(name, file.filename, file.content_type orelse "application/octet-stream");
-        try self.body.appendSlice(self.gpa, file.data);
-        try self.body.appendSlice(self.gpa, "\r\n");
+        try self.flushFraming();
+        if (file.data.len > 0) try self.segments.append(self.gpa, .{ .borrowed = file.data });
+        try self.framing.appendSlice(self.gpa, "\r\n");
+    }
+
+    fn flushFraming(self: *Form) Allocator.Error!void {
+        if (self.framing.items.len == self.pending) return;
+        try self.segments.append(self.gpa, .{ .framing = .{ .start = self.pending, .end = self.framing.items.len } });
+        self.pending = self.framing.items.len;
     }
 
     fn partHead(self: *Form, name: []const u8, filename: ?[]const u8, content_type: ?[]const u8) Allocator.Error!void {
         const gpa = self.gpa;
-        try self.body.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"", .{self.boundary});
-        try appendQuoted(gpa, &self.body, name);
-        try self.body.append(gpa, '"');
+        const body = &self.framing;
+        try body.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"", .{self.boundary});
+        try appendQuoted(gpa, body, name);
+        try body.append(gpa, '"');
         if (filename) |f| {
-            try self.body.appendSlice(gpa, "; filename=\"");
-            try appendQuoted(gpa, &self.body, f);
-            try self.body.append(gpa, '"');
+            try body.appendSlice(gpa, "; filename=\"");
+            try appendQuoted(gpa, body, f);
+            try body.append(gpa, '"');
         }
-        try self.body.appendSlice(gpa, "\r\n");
-        if (content_type) |ct| try self.body.print(gpa, "Content-Type: {s}\r\n", .{ct});
-        try self.body.appendSlice(gpa, "\r\n");
+        try body.appendSlice(gpa, "\r\n");
+        if (content_type) |ct| {
+            try body.appendSlice(gpa, "Content-Type: ");
+            // CR/LF here would inject part headers.
+            try appendQuoted(gpa, body, ct);
+            try body.appendSlice(gpa, "\r\n");
+        }
+        try body.appendSlice(gpa, "\r\n");
     }
 
     /// Writes the closing boundary and returns the body and content type.
     /// The form is empty afterwards and can be reused or deinited.
     pub fn finish(self: *Form) Allocator.Error!Encoded {
         const gpa = self.gpa;
-        try self.body.print(gpa, "--{s}--\r\n", .{self.boundary});
+        try self.framing.print(gpa, "--{s}--\r\n", .{self.boundary});
+        try self.flushFraming();
         const content_type = try std.fmt.allocPrint(gpa, "multipart/form-data; boundary={s}", .{self.boundary});
         errdefer gpa.free(content_type);
-        return .{ .body = try self.body.toOwnedSlice(gpa), .content_type = content_type };
+        const parts = try gpa.alloc([]const u8, self.segments.items.len);
+        errdefer gpa.free(parts);
+        const framing = try self.framing.toOwnedSlice(gpa);
+        for (self.segments.items, parts) |seg, *part| part.* = switch (seg) {
+            .framing => |r| framing[r.start..r.end],
+            .borrowed => |b| b,
+        };
+        self.segments.clearRetainingCapacity();
+        self.pending = 0;
+        return .{ .framing = framing, .parts = parts, .content_type = content_type };
     }
 
     /// Adds every field of `params`, following the rules in the file docs.
@@ -157,6 +210,7 @@ pub const Form = struct {
                     else => try self.addValue(key, value.*),
                 } else @compileError("multipart: unsupported pointer type " ++ @typeName(T));
             },
+            .array => |a| try self.addValue(key, @as([]const a.child, &value)),
             .@"enum", .enum_literal => try self.addField(key, @tagName(value)),
             .bool => try self.addField(key, if (value) "true" else "false"),
             .int, .comptime_int, .float, .comptime_float => {
@@ -202,6 +256,9 @@ test "Form encodes fields, files and arrays" {
     });
     const enc = try form.finish();
     defer enc.deinit(testing.allocator);
+    const body = try enc.concat(testing.allocator);
+    defer testing.allocator.free(body);
+    try testing.expectEqual(body.len, enc.len());
 
     const b = "----zigaiabababababababababababababababab";
     try testing.expectEqualStrings("multipart/form-data; boundary=" ++ b, enc.content_type);
@@ -213,7 +270,28 @@ test "Form encodes fields, files and arrays" {
         "--" ++ b ++ "\r\nContent-Disposition: form-data; name=\"include[]\"\r\n\r\nx\r\n" ++
         "--" ++ b ++ "\r\nContent-Disposition: form-data; name=\"include[]\"\r\n\r\ny\r\n" ++
         "--" ++ b ++ "\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\nfalse\r\n" ++
-        "--" ++ b ++ "--\r\n", enc.body);
+        "--" ++ b ++ "--\r\n", body);
+}
+
+test "Form borrows file data and escapes CR/LF in content types" {
+    const data = "file bytes";
+    var form: Form = .initBoundary(testing.allocator, @splat(0));
+    defer form.deinit();
+    try form.addValue("", .{
+        .file = File{ .filename = "f", .data = data, .content_type = "text/plain\r\nX-Evil: 1" },
+        .dims = [2]u32{ 1, 2 },
+    });
+    const enc = try form.finish();
+    defer enc.deinit(testing.allocator);
+    var found = false;
+    for (enc.parts) |p| {
+        if (p.ptr == data.ptr) found = true;
+    }
+    try testing.expect(found);
+    const body = try enc.concat(testing.allocator);
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.find(u8, body, "Content-Type: text/plain%0D%0AX-Evil: 1\r\n") != null);
+    try testing.expect(std.mem.find(u8, body, "name=\"dims[]\"\r\n\r\n2\r\n") != null);
 }
 
 test "encode uses a random boundary" {

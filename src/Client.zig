@@ -44,7 +44,8 @@ pub const Options = struct {
     transport: ?transport_mod.Transport = null,
     /// How long to wait for response headers on each attempt, in ms. A
     /// timeout fails the attempt with `error.Timeout`, which is retried.
-    /// 0 waits forever. Streaming bodies are not limited once they start.
+    /// 0 waits forever. Reading the body (streaming or not) is not limited
+    /// once the headers arrive, same as openai-node.
     timeout_ms: u64 = default_timeout_ms,
     /// Env: `OPENAI_LOG`. Same `warn` default as openai-node.
     log_level: ?log.Level = null,
@@ -196,12 +197,34 @@ pub fn models(self: *Client) @import("resources/models.zig").Models {
 // Core request plumbing.
 
 /// Sends a request with retries and returns the successful response.
-/// Non-2xx responses become errors. Caller must `close` the response.
+/// `body` is sent as JSON. Non-2xx responses become errors. Caller must
+/// `close` the response.
 pub fn send(
     self: *Client,
     method: std.http.Method,
     path: []const u8,
     body: ?[]const u8,
+    opts: RequestOptions,
+) Error!*transport_mod.Response {
+    return self.sendBody(method, path, if (body) |b| .{ .json = b } else .none, opts);
+}
+
+/// A request body for `sendBody`.
+pub const Body = union(enum) {
+    none,
+    /// Sent with `Content-Type: application/json` unless overridden.
+    json: []const u8,
+    /// Sent as these slices joined, without copying them, with this exact
+    /// content type (used for multipart uploads).
+    parts: struct { content_type: []const u8, parts: []const []const u8 },
+};
+
+/// Like `send`, for any `Body`.
+pub fn sendBody(
+    self: *Client,
+    method: std.http.Method,
+    path: []const u8,
+    body: Body,
     opts: RequestOptions,
 ) Error!*transport_mod.Response {
     const url = try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ self.base_url, path });
@@ -237,11 +260,13 @@ pub fn send(
             .{ .name = "X-Stainless-Retry-Count", .value = retry_count },
         });
         if (timeout_ms > 0) try headers.append(self.gpa, .{ .name = "X-Stainless-Timeout", .value = timeout_header });
-        if (body != null) try headers.append(self.gpa, .{ .name = "Content-Type", .value = "application/json" });
+        if (body == .json) try headers.append(self.gpa, .{ .name = "Content-Type", .value = "application/json" });
         if (self.organization) |org| try headers.append(self.gpa, .{ .name = "OpenAI-Organization", .value = org });
         if (self.project) |p| try headers.append(self.gpa, .{ .name = "OpenAI-Project", .value = p });
         try appendOverriding(self.gpa, &headers, self.default_headers);
         try appendOverriding(self.gpa, &headers, opts.extra_headers);
+        // The multipart boundary must win over any caller Content-Type.
+        if (body == .parts) try appendOverriding(self.gpa, &headers, &.{.{ .name = "Content-Type", .value = body.parts.content_type }});
 
         self.logf(.debug, "[log_{s}] sending request {s} {s} (attempt {d})", .{ &log_id, m, url, attempt + 1 });
         const start = Io.Timestamp.now(self.io, .awake);
@@ -250,7 +275,8 @@ pub fn send(
             .method = method,
             .url = url,
             .headers = headers.items,
-            .body = body,
+            .body = if (body == .json) body.json else null,
+            .body_parts = if (body == .parts) body.parts.parts else &.{},
         }, timeout_ms) catch |err| switch (err) {
             error.ApiConnection, error.Timeout => {
                 const what = if (err == error.Timeout) "timed out" else "failed";
@@ -322,10 +348,13 @@ fn sendTimed(self: *Client, req: transport_mod.Request, timeout_ms: u64) TimedSe
     };
     var buf: [2]Result = undefined;
     var sel: Io.Select(Result) = .init(io, &buf);
-    sel.concurrent(.sent, transport_mod.Transport.send, .{ self.transport, req }) catch
+    sel.concurrent(.sent, transport_mod.Transport.send, .{ self.transport, req }) catch {
+        self.logf(.warn, "cannot run requests concurrently on this Io; sending without the {d}ms timeout", .{timeout_ms});
         return self.transport.send(req);
+    };
     // If the timer cannot start, we still wait for the send itself.
-    sel.concurrent(.timer, Io.sleep, .{ io, .fromMilliseconds(@intCast(@min(timeout_ms, std.math.maxInt(i63)))), .awake }) catch {};
+    sel.concurrent(.timer, Io.sleep, .{ io, .fromMilliseconds(@intCast(@min(timeout_ms, std.math.maxInt(i63)))), .awake }) catch
+        self.logf(.warn, "cannot start the timeout timer on this Io; waiting without the {d}ms timeout", .{timeout_ms});
 
     const first = sel.await() catch |err| {
         drainSelect(&sel);
@@ -358,15 +387,26 @@ pub fn request(
     body: ?[]const u8,
     opts: RequestOptions,
 ) Error!std.json.Parsed(T) {
-    const res = try self.send(method, path, body, opts);
+    return self.requestBody(T, method, path, if (body) |b| .{ .json = b } else .none, opts);
+}
+
+fn requestBody(self: *Client, comptime T: type, method: std.http.Method, path: []const u8, body: Body, opts: RequestOptions) Error!std.json.Parsed(T) {
+    const res = try self.sendBody(method, path, body, opts);
     defer res.close();
     return parseBody(T, self.gpa, res.body);
 }
 
 /// Parses JSON straight from `reader` as it arrives, without buffering the
 /// whole body first, like openai-node's streamed `response.json()`.
+/// Bodies over `max_body_len` fail with `error.InvalidResponse`.
 pub fn parseBody(comptime T: type, gpa: Allocator, reader: *Io.Reader) Error!std.json.Parsed(T) {
-    var json_reader: std.json.Reader = .init(gpa, reader);
+    return parseBodyLimit(T, gpa, reader, max_body_len);
+}
+
+fn parseBodyLimit(comptime T: type, gpa: Allocator, reader: *Io.Reader, limit: usize) Error!std.json.Parsed(T) {
+    var buf: [4096]u8 = undefined;
+    var limited = reader.limited(.limited(limit), &buf);
+    var json_reader: std.json.Reader = .init(gpa, &limited.interface);
     defer json_reader.deinit();
     return std.json.parseFromTokenSource(T, gpa, &json_reader, .{
         .ignore_unknown_fields = true,
@@ -434,13 +474,7 @@ pub fn list(
 pub fn postMultipart(self: *Client, comptime T: type, path: []const u8, params: anytype, opts: RequestOptions) Error!std.json.Parsed(T) {
     const form = try multipart.encode(self.gpa, self.io, params);
     defer form.deinit(self.gpa);
-    var extra: std.ArrayList(std.http.Header) = .empty;
-    defer extra.deinit(self.gpa);
-    try extra.append(self.gpa, .{ .name = "Content-Type", .value = form.content_type });
-    try extra.appendSlice(self.gpa, opts.extra_headers);
-    var o = opts;
-    o.extra_headers = extra.items;
-    return self.request(T, .POST, path, form.body, o);
+    return self.requestBody(T, .POST, path, .{ .parts = .{ .content_type = form.content_type, .parts = form.parts } }, opts);
 }
 
 /// `webhooks.verifySignature` using `secret`, or the client's
@@ -713,7 +747,7 @@ test "postMultipart sends a form with a file" {
     const res = try client.postMultipart(Out, "/files", .{
         .file = multipart.File{ .filename = "data.jsonl", .data = "{}\n" },
         .purpose = "batch",
-    }, .{});
+    }, .{ .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }} });
     defer res.deinit();
     try testing.expectEqualStrings("file-1", res.value.id);
     const req = mock.requests.items[0];
@@ -848,6 +882,17 @@ test "request parses a large body from the stream" {
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, big_len), parsed.value.data.len);
     try testing.expectError(error.InvalidResponse, client.request(Out, .GET, "/x", null, .{}));
+}
+
+test "parseBody rejects bodies over the size limit" {
+    const Out = struct { data: []const u32 };
+    const body = "{\"data\":[1,2,3,4,5,6,7,8,9,10]}";
+    var r: Io.Reader = .fixed(body);
+    try testing.expectError(error.InvalidResponse, parseBodyLimit(Out, testing.allocator, &r, 16));
+    var r2: Io.Reader = .fixed(body);
+    const ok = try parseBodyLimit(Out, testing.allocator, &r2, body.len);
+    defer ok.deinit();
+    try testing.expectEqual(@as(usize, 10), ok.value.data.len);
 }
 
 test "unwrapWebhook uses the client secret" {

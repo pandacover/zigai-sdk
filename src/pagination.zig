@@ -40,7 +40,8 @@ pub fn CursorPage(comptime T: type) type {
         /// Uses the last item's `id` when `T` has one (openai-node's
         /// `CursorPage`), else `last_id` (`ConversationCursorPage`).
         pub fn nextCursor(self: @This()) ?[]const u8 {
-            if (!self.has_more) return null;
+            // Like openai-node's hasNextPage: an empty page ends the list.
+            if (!self.has_more or self.data.len == 0) return null;
             if (comptime @hasField(T, "id")) {
                 if (self.data.len > 0) return self.data[self.data.len - 1].id;
             }
@@ -128,6 +129,7 @@ test "CursorPage.nextCursor" {
     try testing.expectEqualStrings("b", (P{ .data = &.{ .{ .id = "a" }, .{ .id = "b" } }, .has_more = true }).nextCursor().?);
     const Q = CursorPage(struct { n: u32 });
     try testing.expectEqualStrings("z", (Q{ .data = &.{.{ .n = 1 }}, .has_more = true, .last_id = "z" }).nextCursor().?);
+    try testing.expectEqual(@as(?[]const u8, null), (P{ .data = &.{}, .has_more = true, .last_id = "z" }).nextCursor());
 }
 
 test "Client.list iterates across pages using after" {

@@ -12,6 +12,10 @@ pub const Request = struct {
     url: []const u8,
     headers: []const std.http.Header,
     body: ?[]const u8 = null,
+    /// Alternative to `body`: the body is these slices joined in order,
+    /// sent without copying them (used for file uploads). Only used when
+    /// `body` is null.
+    body_parts: []const []const u8 = &.{},
 };
 
 /// A response whose body can be read incrementally (needed for streaming).
@@ -48,6 +52,11 @@ pub const SendError = error{
     CertificateBundleLoadFailure,
 } || Allocator.Error || Io.Cancelable;
 
+/// A pluggable HTTP layer.
+///
+/// `send` must honor `Io` cancelation (return `error.Canceled` from a
+/// canceled wait) for request timeouts to work: the client cancels the
+/// task running `send` when the timeout fires, and waits for it to return.
 pub const Transport = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -113,10 +122,14 @@ pub const StdTransport = struct {
         }) catch |err| return mapErr(err);
         errdefer state.req.deinit();
 
-        if (req.body) |body| {
-            state.req.transfer_encoding = .{ .content_length = body.len };
+        const single: []const []const u8 = if (req.body) |b| &.{b} else &.{};
+        const parts = if (req.body != null) single else req.body_parts;
+        if (req.body != null or parts.len > 0) {
+            var total: usize = 0;
+            for (parts) |p| total += p.len;
+            state.req.transfer_encoding = .{ .content_length = total };
             var bw = state.req.sendBodyUnflushed(&.{}) catch return ioErr(&state.req);
-            bw.writer.writeAll(body) catch return ioErr(&state.req);
+            for (parts) |p| bw.writer.writeAll(p) catch return ioErr(&state.req);
             bw.end() catch return ioErr(&state.req);
             state.req.connection.?.flush() catch return ioErr(&state.req);
         } else {
@@ -273,7 +286,7 @@ pub const MockTransport = struct {
         try self.requests.ensureUnusedCapacity(gpa, 1);
         const url = try gpa.dupe(u8, req.url);
         errdefer gpa.free(url);
-        const body = if (req.body) |b| try gpa.dupe(u8, b) else null;
+        const body = if (req.body) |b| try gpa.dupe(u8, b) else if (req.body_parts.len > 0) try std.mem.concat(gpa, u8, req.body_parts) else null;
         errdefer if (body) |b| gpa.free(b);
         const headers = try gpa.alloc(std.http.Header, req.headers.len);
         var n: usize = 0;
@@ -351,7 +364,8 @@ test "StdTransport sends a request and streams a chunked body over real HTTP" {
         .method = .POST,
         .url = url,
         .headers = &.{ .{ .name = "Authorization", .value = "Bearer sk" }, .{ .name = "Content-Type", .value = "application/json" } },
-        .body = "{\"a\":1}",
+        // Split body: exercises the zero-copy upload path.
+        .body_parts = &.{ "{\"a\"", ":1}" },
     });
     const body = res.readAll(testing.allocator, 1024);
     const status = res.status;

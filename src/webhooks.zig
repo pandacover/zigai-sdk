@@ -11,7 +11,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
-const base64 = std.base64.standard.Decoder;
 
 /// Same as openai-node: 5 minutes.
 pub const default_tolerance_s: i64 = 300;
@@ -74,11 +73,7 @@ pub fn verifySignature(
     // Decode the secret. `whsec_` secrets are base64; others are raw bytes.
     var key_buf: [256]u8 = undefined;
     const key: []const u8 = if (std.mem.startsWith(u8, secret, "whsec_")) blk: {
-        const enc = secret["whsec_".len..];
-        const n = base64.calcSizeForSlice(enc) catch return error.InvalidWebhookSecret;
-        if (n > key_buf.len) return error.InvalidWebhookSecret;
-        base64.decode(key_buf[0..n], enc) catch return error.InvalidWebhookSecret;
-        break :blk key_buf[0..n];
+        break :blk decodeBase64(&key_buf, secret["whsec_".len..]) orelse return error.InvalidWebhookSecret;
     } else secret;
 
     var expected: [HmacSha256.mac_length]u8 = undefined;
@@ -93,11 +88,10 @@ pub fn verifySignature(
     var it = std.mem.splitScalar(u8, signature_header, ' ');
     while (it.next()) |raw| {
         const candidate = if (std.mem.startsWith(u8, raw, "v1,")) raw[3..] else raw;
-        const n = base64.calcSizeForSlice(candidate) catch continue;
-        if (n != expected.len) continue;
-        var got: [HmacSha256.mac_length]u8 = undefined;
-        base64.decode(&got, candidate) catch continue;
-        if (std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, got, expected)) return;
+        var got_buf: [64]u8 = undefined;
+        const got = decodeBase64(&got_buf, candidate) orelse continue;
+        if (got.len != expected.len) continue;
+        if (std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, got[0..expected.len].*, expected)) return;
     }
     return error.InvalidWebhookSignature;
 }
@@ -120,6 +114,25 @@ pub fn unwrap(
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidResponse,
     };
+}
+
+/// Decodes base64 into `out`, accepting padded or unpadded input in the
+/// standard or URL-safe alphabet, like Node's `Buffer.from(s, "base64")`.
+/// Returns null if it is not valid or does not fit.
+fn decodeBase64(out: []u8, s: []const u8) ?[]u8 {
+    const decoders = [_]std.base64.Base64Decoder{
+        std.base64.standard.Decoder,
+        std.base64.standard_no_pad.Decoder,
+        std.base64.url_safe.Decoder,
+        std.base64.url_safe_no_pad.Decoder,
+    };
+    for (decoders) |d| {
+        const n = d.calcSizeForSlice(s) catch continue;
+        if (n > out.len) return null;
+        d.decode(out[0..n], s) catch continue;
+        return out[0..n];
+    }
+    return null;
 }
 
 fn header(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
@@ -191,6 +204,25 @@ test "verifySignature rejects tampering, bad secrets, missing headers and stale 
 
     const bad_ts = [_]std.http.Header{ headers[0], .{ .name = "webhook-timestamp", .value = "soon" }, headers[2] };
     try testing.expectError(error.InvalidWebhookTimestamp, verifySignature(testing.io, test_payload, &bad_ts, test_secret, now));
+}
+
+test "verifySignature accepts unpadded and URL-safe base64" {
+    var sig_buf: [44]u8 = undefined;
+    // base64("key-1") is "a2V5LTE=": try it without padding.
+    const sig = sign(&sig_buf, "key-1", "wh_1", "1750000000", test_payload);
+    var hbuf: [64]u8 = undefined;
+    const unpadded_sig = std.mem.trimEnd(u8, sig, "=");
+    const headers = testHeaders(&hbuf, unpadded_sig);
+    try verifySignature(testing.io, test_payload, &headers, "whsec_a2V5LTE", .{ .now_s = 1750000000 });
+    var url_sig: [44]u8 = undefined;
+    for (sig, url_sig[0..sig.len]) |c, *o| o.* = switch (c) {
+        '+' => '-',
+        '/' => '_',
+        else => c,
+    };
+    var hbuf2: [64]u8 = undefined;
+    const headers2 = testHeaders(&hbuf2, url_sig[0..sig.len]);
+    try verifySignature(testing.io, test_payload, &headers2, "whsec_a2V5LTE=", .{ .now_s = 1750000000 });
 }
 
 test "verifySignature uses raw bytes for secrets without whsec_" {

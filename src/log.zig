@@ -1,6 +1,7 @@
 //! Logging, like openai-node's `logLevel` and `logger` client options.
 //!
-//! Off by default. Set `Client.Options.log_level` or the `OPENAI_LOG`
+//! Defaults to `warn`, like openai-node, which logs nothing for normal
+//! requests. Set `Client.Options.log_level` or the `OPENAI_LOG`
 //! environment variable (`off`, `error`, `warn`, `info`, `debug`). Messages
 //! go to `std.log` under the `.zigai` scope unless you pass a `Logger`.
 //! API keys and auth headers are never logged.
