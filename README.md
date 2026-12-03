@@ -14,6 +14,10 @@ Requires Zig 0.17.1 or newer.
 | `client.responses.create / retrieve / cancel / delete` | `client.responses().create()` / `.createStream()` / `.retrieve()` / `.cancel()` / `.delete()` |
 | `client.embeddings.create()` (base64 by default, decoded to floats) | `client.embeddings().create()` |
 | `client.models.list / retrieve / delete` | `client.models().list()` / `.retrieve()` / `.delete()` |
+| `client.vectorStores` (+ `.files`, `.fileBatches`, `.search`, poll helpers) | `zigai.vector_stores.VectorStores{ .client = &client }` |
+| `client.containers` (+ `.files`, `.files.content`) | `zigai.containers.Containers{ .client = &client }` |
+| `client.conversations` (+ `.items`) | `zigai.conversations.Conversations{ .client = &client }` |
+| `client.beta.assistants`, `client.beta.threads` (+ `.messages`, `.runs`, `.runs.steps`, streaming and poll helpers) | `zigai.beta.Beta{ .client = &client }` |
 | Auto retries (2 by default) on 408, 409, 429, 5xx and connection errors, with `retry-after`, `retry-after-ms`, `x-should-retry` and exponential backoff with jitter | Same, in `retry.zig` |
 | `BadRequestError`, `AuthenticationError`, `RateLimitError`... | `error.BadRequest`, `error.Authentication`, `error.RateLimit`... plus `ErrorInfo` for message, type, code, param and request id |
 | `Stream<T>` over server-sent events | `sse.Stream(T)` |
@@ -90,6 +94,8 @@ zig build run-chat_stream
 zig build run-responses
 zig build run-embeddings
 zig build run-models
+zig build run-assistants
+zig build run-vector_stores -- file_abc123 "query"
 ```
 
 ## Tests
@@ -100,4 +106,4 @@ zig build test
 
 ## Not yet ported
 
-Request timeouts, pagination helpers, file uploads (files, audio, images), and the other API resources (batches, fine-tuning, vector stores, assistants, realtime, webhooks).
+Request timeouts, pagination helpers, file uploads (files, audio, images), and the other API resources (batches, fine-tuning, realtime, webhooks). Container file uploads from raw bytes and vector store `upload` helpers need multipart support; today they take a `file_id` from the Files API.
