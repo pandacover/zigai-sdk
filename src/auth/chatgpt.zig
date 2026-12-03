@@ -733,6 +733,7 @@ pub const Session = struct {
     on_update: ?Listener,
     /// Set by a terminal error; cleared by `replaceCredentials`.
     dead: ?Error = null,
+    /// Internal: read it through `lastError`, which takes the lock.
     last_err: ?Error = null,
     /// Unix seconds before which no refresh is attempted after a failure.
     retry_at: i64 = 0,
