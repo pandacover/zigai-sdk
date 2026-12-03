@@ -27,6 +27,9 @@ pub const Error = error{
     UnexpectedStatus,
     /// The request never got a response (DNS, TCP, TLS, reset...).
     ApiConnection,
+    /// No response head arrived within the request timeout. Retried like
+    /// `ApiConnection` (openai-node's `APIConnectionTimeoutError`).
+    Timeout,
     /// The server sent an `error` event in the middle of a stream.
     StreamError,
     /// The response body was not the JSON shape we expected.

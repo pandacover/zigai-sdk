@@ -3,6 +3,7 @@
 
 pub const Client = @import("Client.zig");
 pub const RequestOptions = Client.RequestOptions;
+pub const ResponseInfo = Client.ResponseInfo;
 
 pub const errors = @import("errors.zig");
 pub const Error = Client.Error;
@@ -11,6 +12,12 @@ pub const ErrorInfo = errors.ErrorInfo;
 pub const retry = @import("retry.zig");
 pub const transport = @import("transport.zig");
 pub const sse = @import("sse.zig");
+pub const query = @import("query.zig");
+pub const pagination = @import("pagination.zig");
+pub const CursorPage = pagination.CursorPage;
+pub const multipart = @import("multipart.zig");
+pub const log = @import("log.zig");
+pub const webhooks = @import("webhooks.zig");
 
 pub const chat = @import("resources/chat.zig");
 pub const responses = @import("resources/responses.zig");
