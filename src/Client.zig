@@ -13,6 +13,9 @@ const errors = @import("errors.zig");
 const retry = @import("retry.zig");
 const transport_mod = @import("transport.zig");
 const sse = @import("sse.zig");
+const pagination = @import("pagination.zig");
+const query = @import("query.zig");
+const multipart = @import("multipart.zig");
 
 pub const version = "0.1.0";
 pub const default_base_url = "https://api.openai.com/v1";
@@ -248,6 +251,48 @@ pub fn postStream(self: *Client, comptime T: type, path: []const u8, params: any
     return .init(self.gpa, res, opts.error_info);
 }
 
+/// GETs one page of a cursor-paginated list. `params` is a struct encoded
+/// as the query string (see `query.withQuery`), e.g. `pagination.CursorParams`.
+pub fn getList(
+    self: *Client,
+    comptime T: type,
+    path: []const u8,
+    params: anytype,
+    opts: RequestOptions,
+) Error!std.json.Parsed(pagination.CursorPage(T)) {
+    const full = try query.withQuery(self.gpa, path, params);
+    defer self.gpa.free(full);
+    return self.request(pagination.CursorPage(T), .GET, full, null, opts);
+}
+
+/// Returns an iterator over every item of a cursor-paginated list,
+/// fetching pages lazily. `params` must have an `after` field. The
+/// iterator borrows `path`, `params` and `opts`; call `deinit` on it.
+pub fn list(
+    self: *Client,
+    comptime T: type,
+    path: []const u8,
+    params: anytype,
+    opts: RequestOptions,
+) pagination.Iterator(T, @TypeOf(params)) {
+    return .{ .client = self, .path = path, .params = params, .opts = opts };
+}
+
+/// Encodes `params` as `multipart/form-data` (see `multipart.zig`), POSTs
+/// it and parses the response into `T`. Use `multipart.File` fields for
+/// file parts.
+pub fn postMultipart(self: *Client, comptime T: type, path: []const u8, params: anytype, opts: RequestOptions) Error!std.json.Parsed(T) {
+    const form = try multipart.encode(self.gpa, self.io, params);
+    defer form.deinit(self.gpa);
+    var extra: std.ArrayList(std.http.Header) = .empty;
+    defer extra.deinit(self.gpa);
+    try extra.append(self.gpa, .{ .name = "Content-Type", .value = form.content_type });
+    try extra.appendSlice(self.gpa, opts.extra_headers);
+    var o = opts;
+    o.extra_headers = extra.items;
+    return self.request(T, .POST, path, form.body, o);
+}
+
 pub fn encodeJson(gpa: Allocator, value: anytype) Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(gpa, value, .{ .emit_null_optional_fields = false });
 }
@@ -283,15 +328,15 @@ fn sleepMs(self: *Client, ms: u64) Io.Cancelable!void {
 }
 
 /// Appends `extra`, replacing headers with the same name (case-insensitive).
-fn appendOverriding(gpa: Allocator, list: *std.ArrayList(std.http.Header), extra: []const std.http.Header) Allocator.Error!void {
+fn appendOverriding(gpa: Allocator, out: *std.ArrayList(std.http.Header), extra: []const std.http.Header) Allocator.Error!void {
     outer: for (extra) |h| {
-        for (list.items) |*existing| {
+        for (out.items) |*existing| {
             if (std.ascii.eqlIgnoreCase(existing.name, h.name)) {
                 existing.* = h;
                 continue :outer;
             }
         }
-        try list.append(gpa, h);
+        try out.append(gpa, h);
     }
 }
 
@@ -472,4 +517,27 @@ fn chatAllocFailures(gpa: Allocator) !void {
 
 test "request does not leak on allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, chatAllocFailures, .{});
+}
+
+test "postMultipart sends a form with a file" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "{\"id\":\"file-1\"}" });
+    var client = try testClient(&mock, .{});
+    defer client.deinit();
+    const Out = struct { id: []const u8 };
+    const res = try client.postMultipart(Out, "/files", .{
+        .file = multipart.File{ .filename = "data.jsonl", .data = "{}\n" },
+        .purpose = "batch",
+    }, .{});
+    defer res.deinit();
+    try testing.expectEqualStrings("file-1", res.value.id);
+    const req = mock.requests.items[0];
+    const ct = req.header("Content-Type").?;
+    try testing.expect(std.mem.startsWith(u8, ct, "multipart/form-data; boundary=----zigai"));
+    const boundary = ct["multipart/form-data; boundary=".len..];
+    try testing.expect(std.mem.find(u8, req.body.?, "filename=\"data.jsonl\"") != null);
+    const tail = try std.fmt.allocPrint(testing.allocator, "--{s}--\r\n", .{boundary});
+    defer testing.allocator.free(tail);
+    try testing.expect(std.mem.endsWith(u8, req.body.?, tail));
 }
