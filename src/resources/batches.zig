@@ -182,3 +182,13 @@ test "batches list" {
     try testing.expectEqualStrings("batch_1", page.value.last_id.?);
     try testing.expectEqualStrings("https://api.openai.com/v1/batches?after=batch_0&limit=1", mock.requests.items[0].url);
 }
+
+test "batches reject a bad id before sending" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    var client = try Client.init(testing.allocator, testing.io, .{ .api_key = "k", .transport = mock.transport() });
+    defer client.deinit();
+    try testing.expectError(error.InvalidPathSegment, client.batches().retrieve("..", .{}));
+    try testing.expectError(error.InvalidPathSegment, client.evals().runs().retrieve("eval_1", "", .{}));
+    try testing.expectEqual(@as(usize, 0), mock.requests.items.len);
+}

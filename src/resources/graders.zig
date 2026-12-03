@@ -249,3 +249,15 @@ test "multi grader round trip" {
     defer back.deinit();
     try testing.expectEqualStrings("eq", back.value.multi.graders.string_check.operation);
 }
+
+test "raw grader round trip" {
+    const json =
+        \\{"type":"new_kind","foo":[1,"x"]}
+    ;
+    const parsed = try std.json.parseFromSlice(Grader, testing.allocator, json, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value == .raw);
+    const s = try std.json.Stringify.valueAlloc(testing.allocator, parsed.value, .{});
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings(json, s);
+}
