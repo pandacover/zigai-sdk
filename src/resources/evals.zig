@@ -5,37 +5,32 @@ const Value = std.json.Value;
 const Client = @import("../Client.zig");
 const paging = @import("paging.zig");
 const graders = @import("graders.zig");
+const tagged = @import("tagged.zig");
 
 pub const Metadata = paging.Metadata;
 pub const Order = paging.Order;
 pub const Grader = graders.Grader;
 
+pub const CustomDataSourceConfig = struct {
+    item_schema: Value,
+    include_sample_schema: ?bool = null,
+};
+
+pub const LogsDataSourceConfig = struct {
+    metadata: ?Value = null,
+};
+
 /// Where an eval's items come from and their schema.
 pub const DataSourceConfig = union(enum) {
     /// Your own items, described by a JSON Schema.
-    custom: struct {
-        item_schema: Value,
-        include_sample_schema: ?bool = null,
-    },
+    custom: CustomDataSourceConfig,
     /// Items taken from stored Responses / Chat Completions logs.
-    logs: struct { metadata: ?Value = null },
+    logs: LogsDataSourceConfig,
     /// Deprecated by OpenAI in favour of `logs`.
-    stored_completions: struct { metadata: ?Value = null },
+    stored_completions: LogsDataSourceConfig,
 
     pub fn jsonStringify(self: DataSourceConfig, jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(@tagName(self));
-        switch (self) {
-            inline else => |c| inline for (comptime std.meta.fieldNames(@TypeOf(c)), comptime std.meta.fieldTypes(@TypeOf(c))) |f_name, f_type| {
-                const v = @field(c, f_name);
-                if (@typeInfo(f_type) != .optional or v != null) {
-                    try jw.objectField(f_name);
-                    try jw.write(v);
-                }
-            },
-        }
-        try jw.endObject();
+        return tagged.write(self, jw, .flat);
     }
 };
 
@@ -66,72 +61,60 @@ pub const CreateParams = struct {
 };
 
 pub const UpdateParams = struct {
-    metadata: ?Metadata = null,
+    /// `.null` clears the metadata.
+    metadata: ?tagged.Nullable(Metadata) = null,
     name: ?[]const u8 = null,
 };
+
+pub const EvalOrderBy = enum { created_at, updated_at };
 
 pub const ListParams = struct {
     after: ?[]const u8 = null,
     limit: ?u32 = null,
     order: ?Order = null,
-    order_by: ?enum { created_at, updated_at } = null,
+    order_by: ?EvalOrderBy = null,
 };
 
 // Runs
 
+pub const FileContentSource = struct {
+    /// Inline items: each `{"item": {...}, "sample": {...}?}`.
+    content: []const Value,
+};
+
+pub const FileIdSource = struct {
+    id: []const u8,
+};
+
 /// Where a run reads items from.
 pub const RunSource = union(enum) {
-    /// Inline items: each `{"item": {...}, "sample": {...}?}`.
-    file_content: []const Value,
-    file_id: []const u8,
+    file_content: FileContentSource,
+    file_id: FileIdSource,
     /// Any other source (`stored_completions`, `responses`) as raw JSON.
     raw: Value,
 
     pub fn jsonStringify(self: RunSource, jw: anytype) !void {
-        switch (self) {
-            .raw => |v| try jw.write(v),
-            .file_content => |items| {
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("file_content");
-                try jw.objectField("content");
-                try jw.write(items);
-                try jw.endObject();
-            },
-            .file_id => |id| {
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("file_id");
-                try jw.objectField("id");
-                try jw.write(id);
-                try jw.endObject();
-            },
-        }
+        return tagged.write(self, jw, .flat);
     }
+};
+
+pub const TemplateInput = struct {
+    /// Messages with `{{item.field}}` templates.
+    template: []const graders.InputMessage,
+};
+
+pub const ItemReferenceInput = struct {
+    /// A path into each item, e.g. "item.input_trajectory".
+    item_reference: []const u8,
 };
 
 /// How a run builds its model inputs.
 pub const InputMessages = union(enum) {
-    /// Messages with `{{item.field}}` templates.
-    template: []const graders.InputMessage,
-    /// A path into each item, e.g. "item.input_trajectory".
-    item_reference: []const u8,
+    template: TemplateInput,
+    item_reference: ItemReferenceInput,
 
     pub fn jsonStringify(self: InputMessages, jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(@tagName(self));
-        switch (self) {
-            .template => |t| {
-                try jw.objectField("template");
-                try jw.write(t);
-            },
-            .item_reference => |r| {
-                try jw.objectField("item_reference");
-                try jw.write(r);
-            },
-        }
-        try jw.endObject();
+        return tagged.write(self, jw, .flat);
     }
 };
 
@@ -147,40 +130,29 @@ pub const RunSamplingParams = struct {
     text: ?Value = null,
 };
 
+pub const JsonlDataSource = struct {
+    source: RunSource,
+};
+
+pub const ModelDataSource = struct {
+    source: RunSource,
+    input_messages: ?InputMessages = null,
+    model: ?[]const u8 = null,
+    sampling_params: ?RunSamplingParams = null,
+};
+
 /// What a run evaluates.
 pub const RunDataSource = union(enum) {
     /// Grade items that already hold the samples.
-    jsonl: struct { source: RunSource },
+    jsonl: JsonlDataSource,
     /// Sample a model with Chat Completions, then grade.
     completions: ModelDataSource,
     /// Sample a model with the Responses API, then grade.
     responses: ModelDataSource,
     raw: Value,
 
-    pub const ModelDataSource = struct {
-        source: RunSource,
-        input_messages: ?InputMessages = null,
-        model: ?[]const u8 = null,
-        sampling_params: ?RunSamplingParams = null,
-    };
-
     pub fn jsonStringify(self: RunDataSource, jw: anytype) !void {
-        switch (self) {
-            .raw => |v| try jw.write(v),
-            inline else => |d, tag| {
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write(@tagName(tag));
-                inline for (comptime std.meta.fieldNames(@TypeOf(d)), comptime std.meta.fieldTypes(@TypeOf(d))) |f_name, f_type| {
-                    const v = @field(d, f_name);
-                    if (@typeInfo(f_type) != .optional or v != null) {
-                        try jw.objectField(f_name);
-                        try jw.write(v);
-                    }
-                }
-                try jw.endObject();
-            },
-        }
+        return tagged.write(self, jw, .flat);
     }
 };
 
@@ -242,11 +214,13 @@ pub const RunCreateParams = struct {
     name: ?[]const u8 = null,
 };
 
+pub const RunStatus = enum { queued, in_progress, completed, canceled, failed };
+
 pub const RunListParams = struct {
     after: ?[]const u8 = null,
     limit: ?u32 = null,
     order: ?Order = null,
-    status: ?enum { queued, in_progress, completed, canceled, failed } = null,
+    status: ?RunStatus = null,
 };
 
 // Output items
@@ -259,22 +233,26 @@ pub const OutputItemResult = struct {
     sample: ?Value = null,
 };
 
+pub const SampleInput = struct { role: []const u8 = "", content: []const u8 = "" };
+pub const SampleOutput = struct { role: ?[]const u8 = null, content: ?[]const u8 = null };
+pub const SampleUsage = struct {
+    cached_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    prompt_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+};
+
 pub const OutputItemSample = struct {
     model: []const u8 = "",
     finish_reason: []const u8 = "",
-    input: []const struct { role: []const u8 = "", content: []const u8 = "" } = &.{},
-    output: []const struct { role: ?[]const u8 = null, content: ?[]const u8 = null } = &.{},
+    input: []const SampleInput = &.{},
+    output: []const SampleOutput = &.{},
     @"error": ?EvalApiError = null,
     max_completion_tokens: ?u64 = null,
     seed: ?i64 = null,
     temperature: ?f64 = null,
     top_p: ?f64 = null,
-    usage: ?struct {
-        cached_tokens: u64 = 0,
-        completion_tokens: u64 = 0,
-        prompt_tokens: u64 = 0,
-        total_tokens: u64 = 0,
-    } = null,
+    usage: ?SampleUsage = null,
 };
 
 pub const OutputItem = struct {
@@ -290,11 +268,13 @@ pub const OutputItem = struct {
     sample: ?OutputItemSample = null,
 };
 
+pub const OutputItemStatus = enum { fail, pass };
+
 pub const OutputItemListParams = struct {
     after: ?[]const u8 = null,
     limit: ?u32 = null,
     order: ?Order = null,
-    status: ?enum { fail, pass } = null,
+    status: ?OutputItemStatus = null,
 };
 
 // Resources
@@ -437,15 +417,18 @@ test "evals create, retrieve, update, list, delete" {
     }, .{});
     defer created.deinit();
     try testing.expectEqualStrings("Math", created.value.name);
-    try testing.expectEqual(@as(?f64, 0.8), created.value.testing_criteria[1].text_similarity.pass_threshold);
+    switch (created.value.testing_criteria[1]) {
+        .text_similarity => |g| try testing.expectEqual(@as(?f64, 0.8), g.pass_threshold),
+        else => return error.TestUnexpectedResult,
+    }
     try testing.expectEqualStrings(
         \\{"data_source_config":{"type":"custom","item_schema":{"type":"object","properties":{"question":{"type":"string"},"answer":{"type":"string"}}},"include_sample_schema":true},"testing_criteria":[{"type":"string_check","name":"exact","input":"{{sample.output_text}}","reference":"{{item.answer}}","operation":"eq"},{"type":"text_similarity","name":"sim","input":"a","reference":"b","evaluation_metric":"fuzzy_match","pass_threshold":0.8}],"name":"Math"}
     , mock.requests.items[0].body.?);
 
     (try evals.retrieve("eval_1", .{})).deinit();
-    (try evals.update("eval_1", .{ .name = "Math v2" }, .{})).deinit();
+    (try evals.update("eval_1", .{ .name = "Math v2", .metadata = .null }, .{})).deinit();
     try testing.expectEqualStrings(
-        \\{"name":"Math v2"}
+        \\{"metadata":null,"name":"Math v2"}
     , mock.requests.items[2].body.?);
     try testing.expectEqual(std.http.Method.POST, mock.requests.items[2].method);
 
@@ -498,12 +481,12 @@ test "eval runs create, retrieve, list, cancel, delete" {
     const run = try runs.create("eval_1", .{
         .name = "r",
         .data_source = .{ .completions = .{
-            .source = .{ .file_content = &.{item.value} },
+            .source = .{ .file_content = .{ .content = &.{item.value} } },
             .model = "gpt-4o-mini",
-            .input_messages = .{ .template = &.{
+            .input_messages = .{ .template = .{ .template = &.{
                 .init("developer", "Answer with a number."),
                 .init("user", "{{item.question}}"),
-            } },
+            } } },
             .sampling_params = .{ .temperature = 0, .max_completion_tokens = 16 },
         } },
     }, .{});
@@ -534,7 +517,7 @@ test "eval runs create, retrieve, list, cancel, delete" {
 
 test "eval run jsonl data source" {
     const s = try Client.encodeJson(testing.allocator, RunCreateParams{
-        .data_source = .{ .jsonl = .{ .source = .{ .file_id = "file-9" } } },
+        .data_source = .{ .jsonl = .{ .source = .{ .file_id = .{ .id = "file-9" } } } },
     });
     defer testing.allocator.free(s);
     try testing.expectEqualStrings(

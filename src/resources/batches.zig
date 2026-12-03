@@ -14,17 +14,25 @@ pub const BatchError = struct {
     param: ?[]const u8 = null,
 };
 
+pub const BatchErrors = struct {
+    object: ?[]const u8 = null,
+    data: ?[]const BatchError = null,
+};
+
 pub const BatchRequestCounts = struct {
     completed: u64 = 0,
     failed: u64 = 0,
     total: u64 = 0,
 };
 
+pub const InputTokensDetails = struct { cached_tokens: u64 = 0 };
+pub const OutputTokensDetails = struct { reasoning_tokens: u64 = 0 };
+
 pub const BatchUsage = struct {
     input_tokens: u64 = 0,
-    input_tokens_details: ?struct { cached_tokens: u64 = 0 } = null,
+    input_tokens_details: ?InputTokensDetails = null,
     output_tokens: u64 = 0,
-    output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
+    output_tokens_details: ?OutputTokensDetails = null,
     total_tokens: u64 = 0,
 };
 
@@ -48,14 +56,17 @@ pub const Batch = struct {
     in_progress_at: ?i64 = null,
     error_file_id: ?[]const u8 = null,
     output_file_id: ?[]const u8 = null,
-    errors: ?struct {
-        object: ?[]const u8 = null,
-        data: ?[]const BatchError = null,
-    } = null,
+    errors: ?BatchErrors = null,
     metadata: ?Metadata = null,
     model: ?[]const u8 = null,
     request_counts: ?BatchRequestCounts = null,
     usage: ?BatchUsage = null,
+};
+
+/// When the output and error files expire.
+pub const OutputExpiresAfter = struct {
+    anchor: []const u8 = "created_at",
+    seconds: u64,
 };
 
 pub const CreateParams = struct {
@@ -67,10 +78,7 @@ pub const CreateParams = struct {
     /// Only "24h" is supported today.
     completion_window: []const u8 = "24h",
     metadata: ?Metadata = null,
-    output_expires_after: ?struct {
-        anchor: []const u8 = "created_at",
-        seconds: u64,
-    } = null,
+    output_expires_after: ?OutputExpiresAfter = null,
 };
 
 pub const ListParams = struct {

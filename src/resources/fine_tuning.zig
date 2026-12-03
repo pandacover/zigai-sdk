@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Client = @import("../Client.zig");
 const paging = @import("paging.zig");
 const graders = @import("graders.zig");
+const tagged = @import("tagged.zig");
 
 pub const Metadata = paging.Metadata;
 pub const Grader = graders.Grader;
@@ -26,7 +27,11 @@ pub fn AutoOr(comptime T: type) type {
         }
 
         pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !Self {
-            return jsonParseFromValue(a, try std.json.Value.jsonParse(a, source, options), options);
+            if (try source.peekNextTokenType() == .string) {
+                const s = try std.json.innerParse([]const u8, a, source, options);
+                return if (std.mem.eql(u8, s, "auto")) .auto else error.UnexpectedToken;
+            }
+            return .{ .value = try std.json.innerParse(T, a, source, options) };
         }
 
         pub fn jsonParseFromValue(a: Allocator, v: std.json.Value, options: std.json.ParseOptions) !Self {
@@ -75,22 +80,22 @@ pub const ReinforcementMethod = struct {
     hyperparameters: ?ReinforcementHyperparameters = null,
 };
 
-/// The fine-tuning method. Set `type` and the matching field.
-pub const Method = struct {
-    /// "supervised", "dpo" or "reinforcement".
-    type: []const u8,
-    supervised: ?SupervisedMethod = null,
-    dpo: ?DpoMethod = null,
-    reinforcement: ?ReinforcementMethod = null,
+/// The fine-tuning method. JSON is `{"type":"dpo","dpo":{...}}`. An
+/// unknown method type in a response parses as `.raw`.
+pub const Method = union(enum) {
+    supervised: SupervisedMethod,
+    dpo: DpoMethod,
+    reinforcement: ReinforcementMethod,
+    raw: std.json.Value,
 
-    pub fn supervisedWith(h: Hyperparameters) Method {
-        return .{ .type = "supervised", .supervised = .{ .hyperparameters = h } };
+    pub fn jsonStringify(self: Method, jw: anytype) !void {
+        return tagged.write(self, jw, .nested);
     }
-    pub fn dpoWith(h: DpoHyperparameters) Method {
-        return .{ .type = "dpo", .dpo = .{ .hyperparameters = h } };
+    pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !Method {
+        return tagged.parse(Method, a, try std.json.Value.jsonParse(a, source, options), options, .nested, .own);
     }
-    pub fn reinforcementWith(grader: Grader, h: ?ReinforcementHyperparameters) Method {
-        return .{ .type = "reinforcement", .reinforcement = .{ .grader = grader, .hyperparameters = h } };
+    pub fn jsonParseFromValue(a: Allocator, v: std.json.Value, options: std.json.ParseOptions) !Method {
+        return tagged.parse(Method, a, v, options, .nested, .copy);
     }
 };
 
@@ -101,9 +106,21 @@ pub const WandbIntegration = struct {
     tags: ?[]const []const u8 = null,
 };
 
-pub const Integration = struct {
-    type: []const u8 = "wandb",
+/// A job integration. JSON is `{"type":"wandb","wandb":{...}}`. Unknown
+/// integration types in a response parse as `.raw`.
+pub const Integration = union(enum) {
     wandb: WandbIntegration,
+    raw: std.json.Value,
+
+    pub fn jsonStringify(self: Integration, jw: anytype) !void {
+        return tagged.write(self, jw, .nested);
+    }
+    pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !Integration {
+        return tagged.parse(Integration, a, try std.json.Value.jsonParse(a, source, options), options, .nested, .own);
+    }
+    pub fn jsonParseFromValue(a: Allocator, v: std.json.Value, options: std.json.ParseOptions) !Integration {
+        return tagged.parse(Integration, a, v, options, .nested, .copy);
+    }
 };
 
 pub const JobError = struct {
@@ -288,10 +305,12 @@ pub const PermissionCreateParams = struct {
     project_ids: []const []const u8,
 };
 
+pub const PermissionOrder = enum { ascending, descending };
+
 pub const PermissionListParams = struct {
     after: ?[]const u8 = null,
     limit: ?u32 = null,
-    order: ?enum { ascending, descending } = null,
+    order: ?PermissionOrder = null,
     project_id: ?[]const u8 = null,
 };
 
@@ -381,7 +400,7 @@ test "fine-tuning job create, retrieve, cancel, pause, resume" {
         .model = "gpt-4o-mini",
         .training_file = "file-t",
         .suffix = "demo",
-        .method = .supervisedWith(.{ .n_epochs = .auto, .learning_rate_multiplier = .{ .value = 0.5 } }),
+        .method = .{ .supervised = .{ .hyperparameters = .{ .n_epochs = .auto, .learning_rate_multiplier = .{ .value = 0.5 } } } },
         .integrations = &.{.{ .wandb = .{ .project = "p", .tags = &.{"x"} } }},
     }, .{});
     defer job.deinit();
@@ -391,7 +410,7 @@ test "fine-tuning job create, retrieve, cancel, pause, resume" {
     try testing.expectEqual(@as(f64, 1.8), hp.learning_rate_multiplier.?.value);
     try testing.expectEqual(@as(u32, 3), hp.n_epochs.?.value);
     try testing.expectEqualStrings("ml", job.value.metadata.?.map.get("team").?);
-    try testing.expect(job.value.method.?.supervised.?.hyperparameters.?.n_epochs.? == .auto);
+    try testing.expect(job.value.method.?.supervised.hyperparameters.?.n_epochs.? == .auto);
     try testing.expectEqualStrings(
         \\{"model":"gpt-4o-mini","training_file":"file-t","integrations":[{"type":"wandb","wandb":{"project":"p","tags":["x"]}}],"method":{"type":"supervised","supervised":{"hyperparameters":{"learning_rate_multiplier":0.5,"n_epochs":"auto"}}},"suffix":"demo"}
     , mock.requests.items[0].body.?);
@@ -518,15 +537,41 @@ test "fine-tuning alpha graders run and validate" {
 
     const v = try client.fineTuning().alpha().graders().validate(.{ .grader = grader }, .{});
     defer v.deinit();
-    try testing.expectEqualStrings("{{item.answer}}", v.value.grader.?.string_check.reference);
+    switch (v.value.grader.?) {
+        .string_check => |g| try testing.expectEqualStrings("{{item.answer}}", g.reference),
+        else => return error.TestUnexpectedResult,
+    }
     try testing.expectEqualStrings("https://api.openai.com/v1/fine_tuning/alpha/graders/validate", mock.requests.items[1].url);
 }
 
 test "reinforcement method serializes its grader" {
-    const m: Method = .reinforcementWith(.{ .python = .{ .name = "py", .source = "def grade(s, i): return 1" } }, .{ .reasoning_effort = "low", .eval_interval = .{ .value = 5 } });
+    const m: Method = .{ .reinforcement = .{
+        .grader = .{ .python = .{ .name = "py", .source = "def grade(s, i): return 1" } },
+        .hyperparameters = .{ .reasoning_effort = "low", .eval_interval = .{ .value = 5 } },
+    } };
     const s = try Client.encodeJson(testing.allocator, m);
     defer testing.allocator.free(s);
     try testing.expectEqualStrings(
         \\{"type":"reinforcement","reinforcement":{"grader":{"type":"python","name":"py","source":"def grade(s, i): return 1"},"hyperparameters":{"eval_interval":5,"reasoning_effort":"low"}}}
     , s);
+}
+
+test "unknown integration and method types still parse" {
+    const json =
+        \\{"id":"ftjob-2","model":"m","status":"queued","training_file":"f",
+        \\"integrations":[{"type":"wandb","wandb":{"project":"p"}},{"type":"other","other":{"x":1}}],
+        \\"method":{"type":"future","future":{}}}
+    ;
+    const job = try std.json.parseFromSlice(FineTuningJob, testing.allocator, json, .{ .ignore_unknown_fields = true });
+    defer job.deinit();
+    try testing.expectEqualStrings("p", job.value.integrations.?[0].wandb.project);
+    try testing.expect(job.value.integrations.?[1] == .raw);
+    try testing.expect(job.value.method.? == .raw);
+}
+
+test "AutoOr rejects strings other than auto" {
+    try testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(AutoOr(u32), testing.allocator, "\"big\"", .{}));
+    const p = try std.json.parseFromSlice(AutoOr(u32), testing.allocator, "7", .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(u32, 7), p.value.value);
 }

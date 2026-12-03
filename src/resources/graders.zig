@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ParseOptions = std.json.ParseOptions;
+const tagged = @import("tagged.zig");
 
 /// Message content for a model grader: plain text, or any other content
 /// shape (input_text, input_image, output_text, audio, or a list) as raw
@@ -21,13 +22,17 @@ pub const Content = union(enum) {
     }
 
     pub fn jsonParse(a: Allocator, source: anytype, options: ParseOptions) !Content {
-        return jsonParseFromValue(a, try Value.jsonParse(a, source, options), options);
+        return switch (try source.peekNextTokenType()) {
+            .string => .{ .text = try std.json.innerParse([]const u8, a, source, options) },
+            else => .{ .raw = try Value.jsonParse(a, source, options) },
+        };
     }
 
-    pub fn jsonParseFromValue(_: Allocator, v: Value, _: ParseOptions) !Content {
+    /// Copies out of `v`, so the result does not borrow from it.
+    pub fn jsonParseFromValue(a: Allocator, v: Value, _: ParseOptions) !Content {
         return switch (v) {
-            .string => |s| .{ .text = s },
-            else => .{ .raw = v },
+            .string => |s| .{ .text = try a.dupe(u8, s) },
+            else => .{ .raw = try tagged.cloneValue(a, v) },
         };
     }
 };
@@ -102,12 +107,15 @@ pub const MultiGrader = struct {
     name: []const u8,
     /// Formula combining sub-grader results, e.g. "0.5 * a + 0.5 * b".
     calculate_output: []const u8,
-    /// The sub-grader(s), as raw JSON.
-    graders: Value,
+    /// The sub-grader.
+    graders: *const Grader,
 };
 
-/// Any grader. JSON uses a `type` field for the variant. `raw` keeps
-/// graders this SDK does not model yet.
+/// Any grader. JSON uses a `type` field for the variant.
+///
+/// A response grader whose `type` this SDK does not know yet parses as
+/// `.raw`, so always `switch` on a parsed grader rather than reading one
+/// variant directly. A known `type` with a bad payload is an error.
 pub const Grader = union(enum) {
     string_check: StringCheckGrader,
     text_similarity: TextSimilarityGrader,
@@ -118,49 +126,15 @@ pub const Grader = union(enum) {
     raw: Value,
 
     pub fn jsonStringify(self: Grader, jw: anytype) !void {
-        switch (self) {
-            .raw => |v| try jw.write(v),
-            inline else => |g, tag| {
-                try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write(@tagName(tag));
-                inline for (comptime std.meta.fieldNames(@TypeOf(g)), comptime std.meta.fieldTypes(@TypeOf(g))) |f_name, f_type| {
-                    const v = @field(g, f_name);
-                    if (@typeInfo(f_type) != .optional or v != null) {
-                        try jw.objectField(f_name);
-                        try jw.write(v);
-                    }
-                }
-                try jw.endObject();
-            },
-        }
+        return tagged.write(self, jw, .flat);
     }
 
     pub fn jsonParse(a: Allocator, source: anytype, options: ParseOptions) !Grader {
-        return jsonParseFromValue(a, try Value.jsonParse(a, source, options), options);
+        return tagged.parse(Grader, a, try Value.jsonParse(a, source, options), options, .flat, .own);
     }
 
     pub fn jsonParseFromValue(a: Allocator, v: Value, options: ParseOptions) !Grader {
-        const ty = switch (v) {
-            .object => |o| if (o.get("type")) |t| switch (t) {
-                .string => |s| s,
-                else => return .{ .raw = v },
-            } else return .{ .raw = v },
-            else => return error.UnexpectedToken,
-        };
-        var o = options;
-        o.ignore_unknown_fields = true;
-        inline for (comptime std.meta.fieldNames(Grader), comptime std.meta.fieldTypes(Grader)) |f_name, f_type| {
-            if (comptime std.mem.eql(u8, f_name, "raw")) continue;
-            if (std.mem.eql(u8, ty, f_name)) {
-                const g = std.json.innerParseFromValue(f_type, a, v, o) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return .{ .raw = v },
-                };
-                return @unionInit(Grader, f_name, g);
-            }
-        }
-        return .{ .raw = v };
+        return tagged.parse(Grader, a, v, options, .flat, .copy);
     }
 };
 
@@ -195,17 +169,19 @@ pub const RunErrors = struct {
 
 pub const RunResponse = struct {
     reward: f64,
-    metadata: ?struct {
-        name: []const u8 = "",
-        type: []const u8 = "",
-        execution_time: f64 = 0,
-        sampled_model_name: ?[]const u8 = null,
-        token_usage: ?u64 = null,
-        scores: ?Value = null,
-        errors: ?RunErrors = null,
-    } = null,
+    metadata: ?RunMetadata = null,
     sub_rewards: ?Value = null,
     model_grader_token_usage_per_model: ?Value = null,
+};
+
+pub const RunMetadata = struct {
+    name: []const u8 = "",
+    type: []const u8 = "",
+    execution_time: f64 = 0,
+    sampled_model_name: ?[]const u8 = null,
+    token_usage: ?u64 = null,
+    scores: ?Value = null,
+    errors: ?RunErrors = null,
 };
 
 pub const ValidateResponse = struct {
@@ -242,4 +218,34 @@ test "grader parse picks the variant or falls back to raw" {
     try testing.expectEqualStrings("y", lm.passing_labels[0]);
     try testing.expect(lm.input[0].content == .raw);
     try testing.expect(parsed.value[2] == .raw);
+}
+
+test "grader with a known type and bad payload is an error" {
+    try testing.expectError(error.MissingField, std.json.parseFromSlice(Grader, testing.allocator,
+        \\{"type":"string_check","name":"a"}
+    , .{}));
+}
+
+test "grader parseFromValue does not borrow from the source" {
+    var src = try std.json.parseFromSlice(Value, testing.allocator,
+        \\[{"type":"python","name":"p","source":"x"},{"type":"new_kind","foo":"bar"}]
+    , .{});
+    const parsed = try std.json.parseFromValue([]const Grader, testing.allocator, src.value, .{});
+    defer parsed.deinit();
+    src.deinit();
+    try testing.expectEqualStrings("x", parsed.value[0].python.source);
+    try testing.expectEqualStrings("bar", parsed.value[1].raw.object.get("foo").?.string);
+}
+
+test "multi grader round trip" {
+    const sub: Grader = .{ .string_check = .{ .name = "a", .input = "i", .reference = "r", .operation = "eq" } };
+    const g: Grader = .{ .multi = .{ .name = "m", .calculate_output = "a", .graders = &sub } };
+    const s = try std.json.Stringify.valueAlloc(testing.allocator, g, .{ .emit_null_optional_fields = false });
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings(
+        \\{"type":"multi","name":"m","calculate_output":"a","graders":{"type":"string_check","name":"a","input":"i","reference":"r","operation":"eq"}}
+    , s);
+    const back = try std.json.parseFromSlice(Grader, testing.allocator, s, .{});
+    defer back.deinit();
+    try testing.expectEqualStrings("eq", back.value.multi.graders.string_check.operation);
 }
