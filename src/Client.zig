@@ -248,6 +248,21 @@ pub fn decisions(self: *Client) @import("resources/decisions.zig").Decisions {
 pub fn contentProvenanceChecks(self: *Client) @import("resources/content_provenance_checks.zig").ContentProvenanceChecks {
     return .{ .client = self };
 }
+pub fn moderations(self: *Client) @import("resources/moderations.zig").Moderations {
+    return .{ .client = self };
+}
+pub fn completions(self: *Client) @import("resources/completions.zig").Completions {
+    return .{ .client = self };
+}
+pub fn batches(self: *Client) @import("resources/batches.zig").Batches {
+    return .{ .client = self };
+}
+pub fn fineTuning(self: *Client) @import("resources/fine_tuning.zig").FineTuning {
+    return .{ .client = self };
+}
+pub fn evals(self: *Client) @import("resources/evals.zig").Evals {
+    return .{ .client = self };
+}
 
 // Core request plumbing.
 

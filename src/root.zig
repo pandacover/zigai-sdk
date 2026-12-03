@@ -37,6 +37,14 @@ pub const chatgpt_auth = @import("auth/chatgpt.zig");
 pub const ApiKeyProvider = Client.ApiKeyProvider;
 pub const realtime = @import("resources/realtime.zig");
 pub const live = @import("resources/live.zig");
+pub const moderations = @import("resources/moderations.zig");
+pub const completions = @import("resources/completions.zig");
+pub const batches = @import("resources/batches.zig");
+pub const fine_tuning = @import("resources/fine_tuning.zig");
+pub const evals = @import("resources/evals.zig");
+pub const graders = @import("resources/graders.zig");
+pub const paging = @import("resources/paging.zig");
+pub const tagged = @import("resources/tagged.zig");
 
 test {
     _ = @import("resources/tests/compile_all.zig");
