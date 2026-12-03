@@ -23,12 +23,20 @@ pub const chat = @import("resources/chat.zig");
 pub const responses = @import("resources/responses.zig");
 pub const embeddings = @import("resources/embeddings.zig");
 pub const models = @import("resources/models.zig");
+pub const admin = @import("resources/admin/admin.zig");
+pub const skills = @import("resources/skills/skills.zig");
+pub const safety = @import("resources/safety/safety.zig");
+pub const decisions = @import("resources/decisions.zig");
+pub const content_provenance_checks = @import("resources/content_provenance_checks.zig");
+pub const resource_util = @import("resources/resource_util.zig");
 
 /// Sign in with ChatGPT (OAuth with the user's ChatGPT plan).
 pub const chatgpt_auth = @import("auth/chatgpt.zig");
 pub const ApiKeyProvider = Client.ApiKeyProvider;
 
 test {
+    _ = @import("resources/tests/compile_all.zig");
+    _ = @import("resources/tests/endpoints.zig");
     @import("std").testing.refAllDecls(@This());
     _ = @import("auth/jwt.zig");
 }

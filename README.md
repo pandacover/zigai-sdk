@@ -14,6 +14,11 @@ Requires Zig 0.17.1 or newer.
 | `client.responses.create / retrieve / cancel / delete` | `client.responses().create()` / `.createStream()` / `.retrieve()` / `.cancel()` / `.delete()` |
 | `client.embeddings.create()` (base64 by default, decoded to floats) | `client.embeddings().create()` |
 | `client.models.list / retrieve / delete` | `client.models().list()` / `.retrieve()` / `.delete()` |
+| `client.admin.organization.*` (projects, users, groups, roles, invites, API keys, certificates, usage, costs, audit logs, spend limits and alerts, health alerts, data retention, external keys and storage, workload identity) | `client.admin().organization().*()`, authenticated with `admin_api_key` / `OPENAI_ADMIN_KEY` |
+| `client.skills` (with `content` and `versions`) | `client.skills()` |
+| `client.safety.alerts / cases` | `client.safety().alerts()` / `.cases()` |
+| `client.decisions.create()` | `client.decisions().create()` |
+| `client.contentProvenanceChecks.create()` | `client.contentProvenanceChecks().create()` |
 | Auto retries (2 by default) on 408, 409, 429, 5xx and connection errors, with `retry-after`, `retry-after-ms`, `x-should-retry` and exponential backoff with jitter | Same, in `retry.zig` |
 | `BadRequestError`, `AuthenticationError`, `RateLimitError`... | `error.BadRequest`, `error.Authentication`, `error.RateLimit`... plus `ErrorInfo` for message, type, code, param and request id |
 | `Stream<T>` over server-sent events | `sse.Stream(T)` |
@@ -190,6 +195,26 @@ zig build run-responses
 zig build run-embeddings
 zig build run-models
 zig build run-chatgpt_sign_in   # no API key needed
+```
+
+### Admin API
+
+Admin endpoints use a separate admin key. A client can hold both keys, or only the admin key.
+
+```zig
+var client = try zigai.Client.init(gpa, io, .{ .admin_api_key = "sk-admin-..." });
+const projects = try client.admin().organization().projects().list(.{ .limit = 20 }, .{});
+defer projects.deinit();
+for (projects.value.data) |p| std.debug.print("{s}\n", .{p.id});
+// Pass `projects.value.nextCursor()` as `.after` to get the next page.
+```
+
+In request params, a field that openai-node lets you set to `null` is a `?Nullable(T)`: leave it out, send `.null` to reset it, or send `.{ .value = x }`. A field that takes one of several object shapes is a tagged union, such as `.condition = .{ .error_rate = .{ .threshold = 0.1, .window_seconds = 300 } }`, and its `type` is filled in for you.
+
+The admin, skills, safety, decisions and content provenance modules are generated from openai-node's TypeScript sources by `tools/gen_resources.py`:
+
+```sh
+python3 tools/gen_resources.py path/to/openai-node/src/resources src/resources
 ```
 
 ## Tests

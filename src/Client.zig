@@ -53,6 +53,9 @@ pub const Options = struct {
     api_key: ?[]const u8 = null,
     /// Called for a key before every request. Takes precedence over `api_key`.
     api_key_provider: ?ApiKeyProvider = null,
+    /// Used by the admin endpoints (`client.admin()`). Env: `OPENAI_ADMIN_KEY`.
+    /// A client may be created with only this key.
+    admin_api_key: ?[]const u8 = null,
     /// Sent as `OpenAI-Organization`. Env: `OPENAI_ORG_ID`.
     organization: ?[]const u8 = null,
     /// Sent as `OpenAI-Project`. Env: `OPENAI_PROJECT_ID`.
@@ -90,6 +93,8 @@ pub const RequestOptions = struct {
     /// Filled with the raw status and headers of the successful response,
     /// like openai-node's `.withResponse()`.
     response_info: ?*ResponseInfo = null,
+    /// Which key goes in the `Authorization` header.
+    auth: Auth = .api_key,
 };
 
 /// Status and headers of a successful response. Owns its strings; call
@@ -128,13 +133,18 @@ pub const ResponseInfo = struct {
     }
 };
 
+/// Authentication schemes, like openai-node's `bearerAuth` and
+/// `adminAPIKeyAuth`.
+pub const Auth = enum { api_key, admin_api_key };
+
 pub const Error = errors.Error || Allocator.Error || Io.Cancelable;
 
 gpa: Allocator,
 io: Io,
-/// Static key. Empty when `api_key_provider` is set.
-api_key: []const u8,
+/// Static key, if any. Unused while `api_key_provider` is set.
+api_key: ?[]const u8,
 api_key_provider: ?ApiKeyProvider,
+admin_api_key: ?[]const u8,
 organization: ?[]const u8,
 project: ?[]const u8,
 base_url: []const u8,
@@ -147,12 +157,11 @@ webhook_secret: ?[]const u8,
 transport: transport_mod.Transport,
 std_transport: ?*transport_mod.StdTransport,
 
-/// Creates a client. `options.api_key` or `options.api_key_provider` is required.
+/// Creates a client. One of `options.api_key`, `options.api_key_provider`
+/// or `options.admin_api_key` is required.
 pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
-    const api_key: []const u8 = if (options.api_key_provider != null)
-        ""
-    else
-        options.api_key orelse return error.MissingApiKey;
+    if (options.api_key == null and options.api_key_provider == null and options.admin_api_key == null)
+        return error.MissingApiKey;
     var std_transport: ?*transport_mod.StdTransport = null;
     const t = options.transport orelse blk: {
         const st = try gpa.create(transport_mod.StdTransport);
@@ -163,8 +172,9 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
     return .{
         .gpa = gpa,
         .io = io,
-        .api_key = api_key,
+        .api_key = options.api_key,
         .api_key_provider = options.api_key_provider,
+        .admin_api_key = options.admin_api_key,
         .organization = options.organization,
         .project = options.project,
         .base_url = std.mem.trimEnd(u8, options.base_url orelse default_base_url, "/"),
@@ -180,12 +190,13 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
 }
 
 /// Like `init`, but fills unset options from `OPENAI_API_KEY`,
-/// `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_LOG` and
-/// `OPENAI_WEBHOOK_SECRET`.
+/// `OPENAI_ADMIN_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`,
+/// `OPENAI_LOG` and `OPENAI_WEBHOOK_SECRET`.
 /// The returned client borrows strings from `env`.
 pub fn initFromEnv(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options) Error!Client {
     var o = options;
     if (o.api_key == null) o.api_key = env.get("OPENAI_API_KEY");
+    if (o.admin_api_key == null) o.admin_api_key = env.get("OPENAI_ADMIN_KEY");
     if (o.base_url == null) o.base_url = env.get("OPENAI_BASE_URL");
     if (o.organization == null) o.organization = env.get("OPENAI_ORG_ID");
     if (o.project == null) o.project = env.get("OPENAI_PROJECT_ID");
@@ -220,6 +231,21 @@ pub fn embeddings(self: *Client) @import("resources/embeddings.zig").Embeddings 
     return .{ .client = self };
 }
 pub fn models(self: *Client) @import("resources/models.zig").Models {
+    return .{ .client = self };
+}
+pub fn admin(self: *Client) @import("resources/admin/admin.zig").Admin {
+    return .{ .client = self };
+}
+pub fn skills(self: *Client) @import("resources/skills/skills.zig").Skills {
+    return .{ .client = self };
+}
+pub fn safety(self: *Client) @import("resources/safety/safety.zig").Safety {
+    return .{ .client = self };
+}
+pub fn decisions(self: *Client) @import("resources/decisions.zig").Decisions {
+    return .{ .client = self };
+}
+pub fn contentProvenanceChecks(self: *Client) @import("resources/content_provenance_checks.zig").ContentProvenanceChecks {
     return .{ .client = self };
 }
 
@@ -259,7 +285,7 @@ pub fn sendBody(
     const url = try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ self.base_url, path });
     defer self.gpa.free(url);
 
-    var auth: ?[]u8 = null;
+    var auth = try self.authHeader(self.gpa, opts);
     defer if (auth) |a| self.gpa.free(a);
 
     const max_retries = opts.max_retries orelse self.max_retries;
@@ -280,17 +306,17 @@ pub fn sendBody(
 
     while (true) {
         headers.clearRetainingCapacity();
+        const attempt = max_retries - retries_remaining;
         // A provider is asked again on every attempt so retries pick up a
         // refreshed token, matching openai-node.
-        if (auth == null or self.api_key_provider != null) {
+        if (attempt > 0 and opts.auth == .api_key and self.api_key_provider != null) {
             if (auth) |a| self.gpa.free(a);
             auth = null;
-            auth = try self.authorization();
+            auth = try self.authHeader(self.gpa, opts);
         }
-        const attempt = max_retries - retries_remaining;
         const retry_count = std.fmt.bufPrint(&retry_count_buf, "{d}", .{attempt}) catch unreachable;
+        if (auth) |a| try headers.append(self.gpa, .{ .name = "Authorization", .value = a });
         try headers.appendSlice(self.gpa, &.{
-            .{ .name = "Authorization", .value = auth.? },
             .{ .name = "Accept", .value = "application/json" },
             .{ .name = "User-Agent", .value = "zigai-sdk/" ++ version },
             .{ .name = "X-Stainless-Retry-Count", .value = retry_count },
@@ -412,6 +438,32 @@ fn drainSelect(sel: anytype) void {
         .sent => |r| if (r) |res| res.close() else |_| {},
         .timer => {},
     };
+}
+
+/// Returns the `Authorization` value ("Bearer <key>") for `opts.auth`, owned
+/// by the caller. For `.api_key`, `api_key_provider` (if set) is asked for a
+/// fresh key first. Returns null when the caller set its own `Authorization`
+/// or `api-key` header in `default_headers` or `opts.extra_headers`, like
+/// openai-node's `validateHeaders`. Fails with `MissingApiKey` otherwise
+/// when the chosen key is not set.
+pub fn authHeader(self: *const Client, gpa: Allocator, opts: RequestOptions) Error!?[]u8 {
+    if (opts.auth == .api_key) if (self.api_key_provider) |provider| {
+        const key = try provider.get(gpa);
+        defer gpa.free(key);
+        return try std.fmt.allocPrint(gpa, "Bearer {s}", .{key});
+    };
+    const key = switch (opts.auth) {
+        .api_key => self.api_key,
+        .admin_api_key => self.admin_api_key,
+    } orelse {
+        for ([_][]const std.http.Header{ self.default_headers, opts.extra_headers }) |hdrs| {
+            for (hdrs) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "authorization") or std.ascii.eqlIgnoreCase(h.name, "api-key")) return null;
+            }
+        }
+        return error.MissingApiKey;
+    };
+    return try std.fmt.allocPrint(gpa, "Bearer {s}", .{key});
 }
 
 /// Sends a request and parses the JSON response body into `T`.
@@ -567,15 +619,6 @@ pub fn logf(self: *const Client, level: log.Level, comptime fmt: []const u8, arg
     self.logger.log(level, msg);
 }
 
-/// Builds the `Authorization` header value. Caller owns the result.
-fn authorization(self: *Client) Error![]u8 {
-    const provider = self.api_key_provider orelse
-        return std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.api_key});
-    const key = try provider.get(self.gpa);
-    defer self.gpa.free(key);
-    return std.fmt.allocPrint(self.gpa, "Bearer {s}", .{key});
-}
-
 fn retryDelayMs(self: *Client, headers: []const std.http.Header, retries_remaining: u32, max_retries: u32) u64 {
     var rnd: [8]u8 = undefined;
     self.io.random(&rnd);
@@ -630,7 +673,7 @@ test "initFromEnv reads OPENAI_* variables" {
     defer mock.deinit();
     var client = try initFromEnv(testing.allocator, testing.io, &env, .{ .transport = mock.transport() });
     defer client.deinit();
-    try testing.expectEqualStrings("sk-env", client.api_key);
+    try testing.expectEqualStrings("sk-env", client.api_key.?);
     try testing.expectEqualStrings("http://localhost:8080/v1", client.base_url);
     try testing.expectEqualStrings("org-1", client.organization.?);
     try testing.expectEqualStrings("proj-1", client.project.?);
@@ -638,7 +681,7 @@ test "initFromEnv reads OPENAI_* variables" {
     // Explicit options win over the environment.
     var client2 = try initFromEnv(testing.allocator, testing.io, &env, .{ .api_key = "sk-explicit", .transport = mock.transport() });
     defer client2.deinit();
-    try testing.expectEqualStrings("sk-explicit", client2.api_key);
+    try testing.expectEqualStrings("sk-explicit", client2.api_key.?);
 }
 
 test "send sets auth and default headers" {
