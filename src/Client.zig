@@ -115,6 +115,21 @@ pub fn embeddings(self: *Client) @import("resources/embeddings.zig").Embeddings 
 pub fn models(self: *Client) @import("resources/models.zig").Models {
     return .{ .client = self };
 }
+pub fn moderations(self: *Client) @import("resources/moderations.zig").Moderations {
+    return .{ .client = self };
+}
+pub fn completions(self: *Client) @import("resources/completions.zig").Completions {
+    return .{ .client = self };
+}
+pub fn batches(self: *Client) @import("resources/batches.zig").Batches {
+    return .{ .client = self };
+}
+pub fn fineTuning(self: *Client) @import("resources/fine_tuning.zig").FineTuning {
+    return .{ .client = self };
+}
+pub fn evals(self: *Client) @import("resources/evals.zig").Evals {
+    return .{ .client = self };
+}
 
 // Core request plumbing.
 

@@ -16,6 +16,13 @@ pub const chat = @import("resources/chat.zig");
 pub const responses = @import("resources/responses.zig");
 pub const embeddings = @import("resources/embeddings.zig");
 pub const models = @import("resources/models.zig");
+pub const moderations = @import("resources/moderations.zig");
+pub const completions = @import("resources/completions.zig");
+pub const batches = @import("resources/batches.zig");
+pub const fine_tuning = @import("resources/fine_tuning.zig");
+pub const evals = @import("resources/evals.zig");
+pub const graders = @import("resources/graders.zig");
+pub const paging = @import("resources/paging.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
