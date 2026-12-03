@@ -217,6 +217,8 @@ pub fn send(
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(self.gpa);
     var retry_count_buf: [16]u8 = undefined;
+    var timeout_buf: [24]u8 = undefined;
+    const timeout_header = std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_ms / 1000}) catch unreachable;
 
     // Not an API request id, just for correlating local log lines.
     var log_id_bytes: [3]u8 = undefined;
@@ -234,6 +236,7 @@ pub fn send(
             .{ .name = "User-Agent", .value = "zigai-sdk/" ++ version },
             .{ .name = "X-Stainless-Retry-Count", .value = retry_count },
         });
+        if (timeout_ms > 0) try headers.append(self.gpa, .{ .name = "X-Stainless-Timeout", .value = timeout_header });
         if (body != null) try headers.append(self.gpa, .{ .name = "Content-Type", .value = "application/json" });
         if (self.organization) |org| try headers.append(self.gpa, .{ .name = "OpenAI-Organization", .value = org });
         if (self.project) |p| try headers.append(self.gpa, .{ .name = "OpenAI-Project", .value = p });
@@ -581,6 +584,7 @@ test "send sets auth and default headers" {
     try testing.expectEqualStrings("proj-1", req.header("OpenAI-Project").?);
     try testing.expectEqualStrings("application/json", req.header("Content-Type").?);
     try testing.expectEqualStrings("0", req.header("X-Stainless-Retry-Count").?);
+    try testing.expectEqualStrings("600", req.header("X-Stainless-Timeout").?);
     // Per-request header overrides the client default.
     try testing.expectEqualStrings("b", req.header("X-Custom").?);
 }
