@@ -15,7 +15,11 @@
 //! try conn.send(zigai.realtime.SessionUpdateEvent{ .session = .{ .output_modalities = &.{"text"} } });
 //! try conn.sendUserText("Say hello");
 //! try conn.send(zigai.realtime.ResponseCreateEvent{});
-//! while (try conn.next()) |ev| { ... }
+//! while (try conn.next()) |event| {
+//!     var ev = event;
+//!     defer ev.deinit();
+//!     if (ev.is("response.output_text.delta")) { ... }
+//! }
 //! ```
 
 const std = @import("std");
@@ -122,13 +126,20 @@ pub const Connection = struct {
     }
 
     /// The next server event, or null once the socket closes. `error`
-    /// events are returned like any other; see `ErrorEvent`.
+    /// events are returned like any other; see `ErrorEvent`. Frames that
+    /// are not valid events are skipped and counted in
+    /// `socket.invalid_events`. Safe to call while other threads `send`.
     pub fn next(self: *Connection) event_socket.Error!?Event {
         return self.socket.next();
     }
 
     pub fn close(self: *Connection) event_socket.Error!void {
         return self.socket.close();
+    }
+
+    /// Wakes a thread blocked in `next`. See `EventSocket.interrupt`.
+    pub fn interrupt(self: *Connection) void {
+        self.socket.interrupt();
     }
 
     /// Base64-encodes raw audio and sends `input_audio_buffer.append`.
@@ -540,7 +551,11 @@ pub const Calls = struct {
     /// and returns the SDP answer.
     pub fn create(self: Calls, params: CallCreateParams, opts: Client.RequestOptions) Client.Error!CallCreateResult {
         const gpa = self.client.gpa;
-        const boundary = "zigai-realtime-call-boundary-7f3a9c";
+        // Random, so it cannot collide with the SDP or session JSON.
+        var rand: [12]u8 = undefined;
+        self.client.io.random(&rand);
+        var boundary_buf: [40]u8 = undefined;
+        const boundary = std.fmt.bufPrint(&boundary_buf, "zigai-{x}", .{&rand}) catch unreachable;
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(gpa);
         try body.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"sdp\"\r\nContent-Type: application/sdp\r\n\r\n", .{boundary});
@@ -553,9 +568,11 @@ pub const Calls = struct {
         }
         try body.print(gpa, "\r\n--{s}--\r\n", .{boundary});
 
+        var ct_buf: [80]u8 = undefined;
+        const content_type = std.fmt.bufPrint(&ct_buf, "multipart/form-data; boundary={s}", .{boundary}) catch unreachable;
         const headers = try withHeaders(gpa, &.{
             .{ .name = "Accept", .value = "application/sdp" },
-            .{ .name = "Content-Type", .value = "multipart/form-data; boundary=" ++ boundary },
+            .{ .name = "Content-Type", .value = content_type },
         }, opts.extra_headers);
         defer gpa.free(headers);
         var o = opts;
@@ -815,7 +832,11 @@ test "calls create sends multipart SDP and returns the answer" {
     const req = mock.requests.items[0];
     try testing.expectEqualStrings("https://api.openai.com/v1/realtime/calls", req.url);
     try testing.expectEqualStrings("application/sdp", req.header("Accept").?);
-    try testing.expect(std.mem.startsWith(u8, req.header("Content-Type").?, "multipart/form-data; boundary="));
+    const ct = req.header("Content-Type").?;
+    try testing.expect(std.mem.startsWith(u8, ct, "multipart/form-data; boundary=zigai-"));
+    const boundary = ct["multipart/form-data; boundary=".len..];
+    try testing.expectEqual(@as(usize, "zigai-".len + 24), boundary.len);
+    for (boundary["zigai-".len..]) |c| try testing.expect(std.ascii.isHex(c));
     const body = req.body.?;
     try testing.expect(std.mem.indexOf(u8, body, "name=\"sdp\"\r\nContent-Type: application/sdp\r\n\r\nv=0\r\noffer\r\n") != null);
     try testing.expect(std.mem.indexOf(u8, body, "name=\"session\"\r\nContent-Type: application/json\r\n\r\n{\"type\":\"realtime\",\"model\":\"gpt-realtime\"}") != null);
@@ -909,6 +930,7 @@ test "loopback: connect, send and receive over a real socket" {
     var srv: LoopbackServer = .{ .server = try addr.listen(io, .{ .reuse_address = true }) };
     defer srv.server.deinit(io);
     const port = srv.server.socket.address.getPort();
+    var addr_for_wake = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
 
     const thread = try std.Thread.spawn(.{}, LoopbackServer.run, .{ &srv, io });
 
@@ -919,6 +941,8 @@ test "loopback: connect, send and receive over a real socket" {
     const rt: Realtime = .{ .client = &client };
 
     var conn = rt.connect(.{ .model = "gpt-realtime" }, .{}) catch |err| {
+        // Unblock the server's accept() so join() cannot hang.
+        if (addr_for_wake.connect(io, .{ .mode = .stream })) |st| st.close(io) else |_| {}
         thread.join();
         return err;
     };
@@ -938,4 +962,62 @@ test "loopback: connect, send and receive over a real socket" {
     try testing.expectEqualStrings("/v1/realtime?model=gpt-realtime", srv.target[0..srv.target_len]);
     try testing.expectEqualStrings("Bearer sk-loop", srv.auth[0..srv.auth_len]);
     try testing.expectEqualStrings("{\"type\":\"response.create\"}", srv.received[0..srv.received_len]);
+}
+
+/// Accepts one connection, optionally completes the WebSocket handshake,
+/// then reads until EOF without ever answering.
+fn silentServer(server: *std.Io.net.Server, io: std.Io, upgrade: bool) void {
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var recv_buf: [4096]u8 = undefined;
+    var send_buf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &recv_buf);
+    var sw = stream.writer(io, &send_buf);
+    if (upgrade) {
+        var http_server: std.http.Server = .init(&sr.interface, &sw.interface);
+        var request = http_server.receiveHead() catch return;
+        const key = switch (request.upgradeRequested()) {
+            .websocket => |k| k orelse return,
+            else => return,
+        };
+        var ws = request.respondWebSocket(.{ .key = key }) catch return;
+        ws.flush() catch return;
+    }
+    _ = sr.interface.discardRemaining() catch {};
+}
+
+fn elapsedMs(io: std.Io, start: std.Io.Timestamp) i64 {
+    return start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
+}
+
+test "loopback: handshake and close time out instead of hanging" {
+    const io = testing.io;
+    inline for (.{ false, true }) |upgrade| {
+        var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+        const thread = try std.Thread.spawn(.{}, silentServer, .{ &server, io, upgrade });
+        defer thread.join();
+
+        var base_buf: [64]u8 = undefined;
+        const base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}/v1", .{port});
+        var client = try Client.init(testing.allocator, io, .{ .api_key = "sk", .base_url = base });
+        defer client.deinit();
+        const rt: Realtime = .{ .client = &client };
+        const opts: SocketOptions = .{ .handshake_timeout_ms = 200, .close_timeout_ms = 200 };
+
+        const start = std.Io.Timestamp.now(io, .awake);
+        if (upgrade) {
+            // The server never answers our close frame; deinit gives up.
+            var conn = try rt.connect(.{ .model = "m" }, opts);
+            conn.deinit();
+        } else {
+            // The server never sends the upgrade response.
+            try testing.expectError(error.Timeout, rt.connect(.{ .model = "m" }, opts));
+        }
+        const ms = elapsedMs(io, start);
+        try testing.expect(ms >= 150);
+        try testing.expect(ms < 5000);
+    }
 }

@@ -4,6 +4,14 @@
 //! pair, so tests can run it over in-memory buffers. `connect` opens a real
 //! `ws://` or `wss://` connection by sending the HTTP upgrade through
 //! `std.http.Client`, which also handles TLS.
+//!
+//! Threading: one thread may read (`readMessage`) while any number of other
+//! threads write (`writeMessage`, `ping`, `close`). Every frame, including
+//! the automatic pong and close replies sent from the reading thread, is
+//! written under one mutex, so frames never interleave on the wire. Do not
+//! call `readMessage` from two threads at once, and do not `deinit` while
+//! another thread is still using the connection (call `Socket.interrupt`
+//! first to wake a blocked reader).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -13,6 +21,10 @@ const errors = @import("errors.zig");
 /// Largest message we will buffer by default. Realtime audio deltas are a
 /// few KB each, so this is very generous.
 pub const default_max_message_len = 16 * 1024 * 1024;
+
+/// After a message larger than this, the read buffer is freed instead of
+/// kept, so one big message does not pin memory for the socket's lifetime.
+pub const retained_buffer_limit = 1024 * 1024;
 
 pub const Opcode = enum(u4) {
     continuation = 0,
@@ -41,6 +53,15 @@ pub const CloseCode = struct {
     pub const protocol_error: u16 = 1002;
     pub const invalid_data: u16 = 1007;
     pub const too_big: u16 = 1009;
+
+    /// Whether `code` may appear in a close frame (RFC 6455 7.4).
+    pub fn isValid(code: u16) bool {
+        return switch (code) {
+            1000...1003, 1007...1014 => true,
+            3000...4999 => true,
+            else => false,
+        };
+    }
 };
 
 pub const Error = error{
@@ -54,6 +75,8 @@ pub const Error = error{
     WriteFailed,
 } || Allocator.Error;
 
+pub const State = enum(u8) { open, closing, closed };
+
 /// The frame layer. Owns a buffer for reassembling fragmented messages.
 pub const Conn = struct {
     gpa: Allocator,
@@ -64,14 +87,16 @@ pub const Conn = struct {
     flush_ctx: ?*anyopaque = null,
     flush_fn: ?*const fn (ctx: *anyopaque) Io.Writer.Error!void = null,
     max_message_len: usize = default_max_message_len,
+    /// Reader-thread only.
     message: std.ArrayList(u8) = .empty,
-    state: State = .open,
-    /// Set when the peer sends a close frame.
+    /// Serializes all frame writes.
+    write_mutex: Io.Mutex = .init,
+    state_: std.atomic.Value(State) = .init(.open),
+    /// Set when the peer sends a close frame. Read after `readMessage`
+    /// returns null.
     close_code: ?u16 = null,
     close_reason_buf: [123]u8 = undefined,
     close_reason_len: u8 = 0,
-
-    pub const State = enum { open, closing, closed };
 
     pub fn init(gpa: Allocator, io: Io, in: *Io.Reader, out: *Io.Writer) Conn {
         return .{ .gpa = gpa, .io = io, .in = in, .out = out };
@@ -81,6 +106,14 @@ pub const Conn = struct {
         self.message.deinit(self.gpa);
     }
 
+    pub fn state(self: *const Conn) State {
+        return self.state_.load(.acquire);
+    }
+
+    fn setState(self: *Conn, s: State) void {
+        self.state_.store(s, .release);
+    }
+
     pub fn closeReason(self: *const Conn) []const u8 {
         return self.close_reason_buf[0..self.close_reason_len];
     }
@@ -88,8 +121,12 @@ pub const Conn = struct {
     /// Reads the next text or binary message. Answers pings and skips pongs.
     /// Returns null once the peer closes the connection.
     pub fn readMessage(self: *Conn) Error!?Message {
-        if (self.state == .closed) return null;
-        self.message.clearRetainingCapacity();
+        if (self.state() == .closed) return null;
+        if (self.message.capacity > retained_buffer_limit) {
+            self.message.clearAndFree(self.gpa);
+        } else {
+            self.message.clearRetainingCapacity();
+        }
         var msg_op: ?Opcode = null;
         while (true) {
             const head = self.in.takeArray(2) catch |err| return self.readErr(err);
@@ -113,7 +150,7 @@ pub const Conn = struct {
                     const payload = buf[0..@intCast(len)];
                     self.in.readSliceAll(payload) catch |err| return self.readErr(err);
                     switch (op) {
-                        .ping => if (self.state == .open) try self.writeFrame(.pong, payload),
+                        .ping => self.writeControlReply(.pong, payload),
                         .pong => {},
                         .close => {
                             try self.handleClose(payload);
@@ -158,9 +195,12 @@ pub const Conn = struct {
         return self.writeMessage(.binary, data);
     }
 
+    /// Thread-safe.
     pub fn writeMessage(self: *Conn, op: Opcode, data: []const u8) Error!void {
-        if (self.state != .open) return error.ConnectionClosed;
-        return self.writeFrame(op, data);
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.state() != .open) return error.ConnectionClosed;
+        return self.writeFrameLocked(op, data);
     }
 
     pub fn ping(self: *Conn, data: []const u8) Error!void {
@@ -169,32 +209,37 @@ pub const Conn = struct {
     }
 
     /// Starts the closing handshake. Does nothing if already closing.
+    /// `reason` is cut to 123 bytes on a UTF-8 boundary. Thread-safe.
     pub fn close(self: *Conn, code: u16, reason: []const u8) Error!void {
-        if (self.state != .open) return;
         var buf: [125]u8 = undefined;
         std.mem.writeInt(u16, buf[0..2], code, .big);
-        const r = reason[0..@min(reason.len, 123)];
+        const r = truncateUtf8(reason, 123);
         @memcpy(buf[2..][0..r.len], r);
-        self.state = .closing;
-        try self.writeFrame(.close, buf[0 .. 2 + r.len]);
+
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.state() != .open) return;
+        self.setState(.closing);
+        try self.writeFrameLocked(.close, buf[0 .. 2 + r.len]);
     }
 
     /// Closes, then reads until the peer's close frame arrives (or EOF), so
-    /// the closing handshake completes. Errors are ignored.
+    /// the closing handshake completes. Errors are ignored. This blocks for
+    /// as long as the peer takes; `Socket.deinit` bounds it with a timeout.
     pub fn closeAndDrain(self: *Conn, code: u16, reason: []const u8) void {
         self.close(code, reason) catch {
-            self.state = .closed;
+            self.setState(.closed);
             return;
         };
-        while (self.state != .closed) {
+        while (self.state() != .closed) {
             const m = self.readMessage() catch break;
             if (m == null) break;
         }
-        self.state = .closed;
+        self.setState(.closed);
     }
 
-    /// Writes one masked frame and flushes it.
-    pub fn writeFrame(self: *Conn, op: Opcode, payload: []const u8) Error!void {
+    /// Writes one masked frame and flushes it. Caller holds `write_mutex`.
+    fn writeFrameLocked(self: *Conn, op: Opcode, payload: []const u8) Error!void {
         var header: [14]u8 = undefined;
         header[0] = 0x80 | @as(u8, @backingInt(op));
         var n: usize = 2;
@@ -230,23 +275,34 @@ pub const Conn = struct {
         }
     }
 
+    /// Sends a pong or close reply from the reading thread, if still open.
+    /// Write errors are ignored here; the next read or write reports them.
+    fn writeControlReply(self: *Conn, op: Opcode, payload: []const u8) void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.state() != .open) return;
+        self.writeFrameLocked(op, payload) catch {};
+    }
+
     fn handleClose(self: *Conn, payload: []const u8) Error!void {
         if (payload.len == 1) return self.fail(CloseCode.protocol_error);
         if (payload.len >= 2) {
-            self.close_code = std.mem.readInt(u16, payload[0..2], .big);
+            const code = std.mem.readInt(u16, payload[0..2], .big);
+            if (!CloseCode.isValid(code)) return self.fail(CloseCode.protocol_error);
             const reason = payload[2..];
+            if (!std.unicode.utf8ValidateSlice(reason)) return self.fail(CloseCode.invalid_data);
+            self.close_code = code;
             @memcpy(self.close_reason_buf[0..reason.len], reason);
             self.close_reason_len = @intCast(reason.len);
         }
-        if (self.state == .open) {
-            // Echo the code back to finish the handshake.
-            self.writeFrame(.close, payload[0..@min(payload.len, 2)]) catch {};
-        }
-        self.state = .closed;
+        // Echo the code back to finish the handshake (only if we did not
+        // start the close ourselves).
+        self.writeControlReply(.close, payload[0..@min(payload.len, 2)]);
+        self.setState(.closed);
     }
 
     fn readErr(self: *Conn, err: Io.Reader.Error) Error {
-        self.state = .closed;
+        self.setState(.closed);
         return switch (err) {
             error.EndOfStream => error.ConnectionClosed,
             error.ReadFailed => error.ReadFailed,
@@ -258,15 +314,22 @@ pub const Conn = struct {
     }
 
     fn failWith(self: *Conn, code: u16, err: Error) Error {
-        if (self.state == .open) {
-            var buf: [2]u8 = undefined;
-            std.mem.writeInt(u16, &buf, code, .big);
-            self.writeFrame(.close, &buf) catch {};
-        }
-        self.state = .closed;
+        var buf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &buf, code, .big);
+        self.writeControlReply(.close, &buf);
+        self.setState(.closed);
         return err;
     }
 };
+
+/// Cuts `s` to at most `max` bytes without splitting a UTF-8 sequence.
+pub fn truncateUtf8(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var end = max;
+    // Step back over continuation bytes (10xxxxxx) to a sequence start.
+    while (end > 0 and s[end] & 0xc0 == 0x80) end -= 1;
+    return s[0..end];
+}
 
 // Handshake helpers
 
@@ -293,6 +356,15 @@ pub fn acceptKey(key: []const u8) [28]u8 {
     return out;
 }
 
+/// Whether a comma-separated header value contains `token`, ignoring case.
+pub fn headerHasToken(value: []const u8, token: []const u8) bool {
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, part, " \t"), token)) return true;
+    }
+    return false;
+}
+
 // Real connections
 
 pub const ConnectOptions = struct {
@@ -301,31 +373,93 @@ pub const ConnectOptions = struct {
     max_message_len: usize = default_max_message_len,
     /// Filled with the status and body when the server refuses the upgrade.
     error_info: ?*errors.ErrorInfo = null,
+    /// Reuse this HTTP client (and its loaded CA bundle and proxy
+    /// settings). It must outlive the socket. When null, the socket makes
+    /// its own.
+    http_client: ?*std.http.Client = null,
+    /// Gives up on the upgrade response after this long. 0 waits forever.
+    handshake_timeout_ms: u64 = 30_000,
+    /// How long `deinit` waits for the server's close reply before
+    /// dropping the TCP connection (RFC 6455 7.1.1). 0 skips the wait.
+    close_timeout_ms: u64 = 2_000,
 };
 
 pub const ConnectError = errors.Error || Error || Io.Cancelable || error{
-    /// The server answered 101 but with a bad `Sec-WebSocket-Accept`.
+    /// The server answered 101 but with bad `Upgrade`, `Connection` or
+    /// `Sec-WebSocket-Accept` headers.
     HandshakeFailed,
+    /// No upgrade response within `handshake_timeout_ms`.
+    Timeout,
+};
+
+/// Shuts a stream down after a delay unless stopped first. Used to put a
+/// deadline on blocking reads.
+const Watchdog = struct {
+    future: ?Io.Future(bool) = null,
+
+    fn start(io: Io, stream: Io.net.Stream, ms: u64) Watchdog {
+        if (ms == 0) return .{};
+        const f = io.concurrent(fire, .{ io, stream, ms }) catch return .{};
+        return .{ .future = f };
+    }
+
+    fn fire(io: Io, stream: Io.net.Stream, ms: u64) bool {
+        io.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch return false;
+        stream.shutdown(io, .both) catch {};
+        return true;
+    }
+
+    /// Stops the watchdog. Returns true if it already fired.
+    fn stop(self: *Watchdog, io: Io) bool {
+        var f = self.future orelse return false;
+        self.future = null;
+        return f.cancel(io);
+    }
 };
 
 /// A live connection opened with `connect`. Call `deinit` when done.
 pub const Socket = struct {
     gpa: Allocator,
     io: Io,
-    http: std.http.Client,
+    http: *std.http.Client,
+    owns_http: bool,
     connection: *std.http.Client.Connection,
     conn: Conn,
     url: []u8,
+    close_timeout_ms: u64,
 
-    /// Sends a close frame (if still open) and frees everything.
+    /// Closes the connection (waiting up to `close_timeout_ms` for the
+    /// server's close reply) and frees everything.
     pub fn deinit(self: *Socket) void {
-        if (self.conn.state == .open) self.conn.close(CloseCode.normal, "") catch {};
+        if (self.conn.state() != .closed) {
+            if (self.close_timeout_ms == 0) {
+                self.conn.close(CloseCode.normal, "") catch {};
+            } else {
+                var dog: Watchdog = .start(self.io, self.stream(), self.close_timeout_ms);
+                self.conn.closeAndDrain(CloseCode.normal, "");
+                _ = dog.stop(self.io);
+            }
+        }
         self.conn.deinit();
         self.connection.closing = true;
         self.http.connection_pool.release(self.connection, self.io);
-        self.http.deinit();
+        if (self.owns_http) {
+            self.http.deinit();
+            self.gpa.destroy(self.http);
+        }
         self.gpa.free(self.url);
         self.gpa.destroy(self);
+    }
+
+    /// Shuts the TCP stream down, waking a thread blocked in `readMessage`
+    /// (it gets `ConnectionClosed` or `ReadFailed`). Use it to apply your
+    /// own read timeout. Thread-safe.
+    pub fn interrupt(self: *Socket) void {
+        self.stream().shutdown(self.io, .both) catch {};
+    }
+
+    fn stream(self: *Socket) Io.net.Stream {
+        return self.connection.stream_reader.stream;
     }
 
     fn flushConnection(ctx: *anyopaque) Io.Writer.Error!void {
@@ -338,18 +472,26 @@ pub const Socket = struct {
 pub fn connect(gpa: Allocator, io: Io, url: []const u8, options: ConnectOptions) ConnectError!*Socket {
     const s = try gpa.create(Socket);
     errdefer gpa.destroy(s);
+    const http, const owns_http = if (options.http_client) |c| .{ c, false } else blk: {
+        const c = try gpa.create(std.http.Client);
+        c.* = .{ .allocator = gpa, .io = io };
+        break :blk .{ c, true };
+    };
+    errdefer if (owns_http) {
+        http.deinit();
+        gpa.destroy(http);
+    };
     s.* = .{
         .gpa = gpa,
         .io = io,
-        .http = .{ .allocator = gpa, .io = io },
+        .http = http,
+        .owns_http = owns_http,
         .connection = undefined,
         .conn = undefined,
         .url = try gpa.dupe(u8, url),
+        .close_timeout_ms = options.close_timeout_ms,
     };
-    errdefer {
-        s.http.deinit();
-        gpa.free(s.url);
-    }
+    errdefer gpa.free(s.url);
 
     const uri = std.Uri.parse(s.url) catch return error.InvalidUrl;
     if (!std.mem.eql(u8, uri.scheme, "ws") and !std.mem.eql(u8, uri.scheme, "wss")) return error.InvalidUrl;
@@ -364,7 +506,7 @@ pub fn connect(gpa: Allocator, io: Io, url: []const u8, options: ConnectOptions)
     });
     try headers.appendSlice(gpa, options.headers);
 
-    var req = s.http.request(.GET, uri, .{
+    var req = http.request(.GET, uri, .{
         .redirect_behavior = .unhandled,
         .keep_alive = false,
         .headers = .{
@@ -378,8 +520,14 @@ pub fn connect(gpa: Allocator, io: Io, url: []const u8, options: ConnectOptions)
     }) catch |err| return mapRequestErr(err);
     defer req.deinit();
 
-    req.sendBodiless() catch return error.ApiConnection;
-    var res = req.receiveHead(&.{}) catch |err| return mapRequestErr(err);
+    var dog: Watchdog = .start(io, req.connection.?.stream_reader.stream, options.handshake_timeout_ms);
+    defer _ = dog.stop(io);
+    const head_result = blk: {
+        req.sendBodiless() catch break :blk error.ApiConnection;
+        break :blk req.receiveHead(&.{});
+    };
+    if (dog.stop(io)) return error.Timeout;
+    var res = head_result catch |err| return mapRequestErr(err);
     const status: u16 = @backingInt(res.head.status);
 
     if (status != 101) {
@@ -404,17 +552,21 @@ pub fn connect(gpa: Allocator, io: Io, url: []const u8, options: ConnectOptions)
         return errors.fromStatus(status);
     }
 
+    // RFC 6455 4.1: check Upgrade, Connection and Sec-WebSocket-Accept.
     var accept_ok = false;
     var upgrade_ok = false;
+    var connection_ok = false;
     var it = res.head.iterateHeaders();
     while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-accept")) {
             accept_ok = std.mem.eql(u8, std.mem.trim(u8, h.value, " "), &acceptKey(&key));
         } else if (std.ascii.eqlIgnoreCase(h.name, "upgrade")) {
             upgrade_ok = std.ascii.eqlIgnoreCase(std.mem.trim(u8, h.value, " "), "websocket");
+        } else if (std.ascii.eqlIgnoreCase(h.name, "connection")) {
+            connection_ok = connection_ok or headerHasToken(h.value, "upgrade");
         }
     }
-    if (!accept_ok or !upgrade_ok) return error.HandshakeFailed;
+    if (!accept_ok or !upgrade_ok or !connection_ok) return error.HandshakeFailed;
 
     // Take the connection away from the request; it now speaks WebSocket.
     const connection = req.connection.?;
@@ -525,6 +677,22 @@ test acceptKey {
     try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &acceptKey("dGhlIHNhbXBsZSBub25jZQ=="));
 }
 
+test headerHasToken {
+    try testing.expect(headerHasToken("Upgrade", "upgrade"));
+    try testing.expect(headerHasToken("keep-alive, Upgrade", "upgrade"));
+    try testing.expect(!headerHasToken("keep-alive", "upgrade"));
+    try testing.expect(!headerHasToken("upgraded", "upgrade"));
+}
+
+test truncateUtf8 {
+    try testing.expectEqualStrings("abc", truncateUtf8("abc", 5));
+    // "é" is 2 bytes; cutting at 2 would split it.
+    try testing.expectEqualStrings("a", truncateUtf8("a\xc3\xa9b", 2));
+    try testing.expectEqualStrings("a\xc3\xa9", truncateUtf8("a\xc3\xa9b", 3));
+    // A 4-byte emoji cut in the middle drops entirely.
+    try testing.expectEqualStrings("", truncateUtf8("\xf0\x9f\x98\x80", 3));
+}
+
 test "reads text, binary and fragmented messages" {
     const gpa = testing.allocator;
     var input: std.ArrayList(u8) = .empty;
@@ -597,6 +765,35 @@ test "writes masked frames of every length class" {
     try testing.expectEqual(@as(?TestFrameIterator.Frame, null), try it.next());
 }
 
+fn writerThread(conn: *Conn, id: u8, payload_len: usize) void {
+    var buf: [2048]u8 = undefined;
+    @memset(buf[0..payload_len], id);
+    for (0..200) |_| conn.writeBinary(buf[0..payload_len]) catch return;
+}
+
+test "concurrent writers never interleave frames" {
+    const gpa = testing.allocator;
+    var reader: Io.Reader = .fixed("");
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var conn: Conn = .init(gpa, testing.io, &reader, &out.writer);
+    defer conn.deinit();
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, writerThread, .{ &conn, @as(u8, @intCast(i + 1)), 100 + i * 500 });
+    for (threads) |t| t.join();
+
+    var it: TestFrameIterator = .{ .bytes = out.written(), .gpa = gpa };
+    defer it.deinit();
+    var count: usize = 0;
+    while (try it.next()) |f| : (count += 1) {
+        const id = f.payload[0];
+        try testing.expectEqual(100 + (@as(usize, id) - 1) * 500, f.payload.len);
+        for (f.payload) |b| try testing.expectEqual(id, b);
+    }
+    try testing.expectEqual(@as(usize, 800), count);
+}
+
 test "close handshake from the server" {
     const gpa = testing.allocator;
     const frame = try testFrame(gpa, true, .close, "\x03\xe8bye");
@@ -610,7 +807,7 @@ test "close handshake from the server" {
     try testing.expectEqual(@as(?Message, null), try conn.readMessage());
     try testing.expectEqual(@as(?u16, 1000), conn.close_code);
     try testing.expectEqualStrings("bye", conn.closeReason());
-    try testing.expectEqual(Conn.State.closed, conn.state);
+    try testing.expectEqual(State.closed, conn.state());
     try testing.expectError(error.ConnectionClosed, conn.writeText("late"));
 
     var it: TestFrameIterator = .{ .bytes = out.written(), .gpa = gpa };
@@ -631,7 +828,7 @@ test "client close then drain" {
     defer conn.deinit();
 
     conn.closeAndDrain(CloseCode.normal, "done");
-    try testing.expectEqual(Conn.State.closed, conn.state);
+    try testing.expectEqual(State.closed, conn.state());
     var it: TestFrameIterator = .{ .bytes = out.written(), .gpa = gpa };
     defer it.deinit();
     const f = (try it.next()).?;
@@ -641,24 +838,51 @@ test "client close then drain" {
     try testing.expectEqual(@as(?TestFrameIterator.Frame, null), try it.next());
 }
 
+test "close reason is cut on a UTF-8 boundary" {
+    const gpa = testing.allocator;
+    var reader: Io.Reader = .fixed("");
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var conn: Conn = .init(gpa, testing.io, &reader, &out.writer);
+    defer conn.deinit();
+    const reason = @as([122]u8, @splat('a')) ++ "\xc3\xa9"; // 124 bytes, é straddles byte 123
+    try conn.close(CloseCode.normal, reason);
+    var it: TestFrameIterator = .{ .bytes = out.written(), .gpa = gpa };
+    defer it.deinit();
+    const f = (try it.next()).?;
+    try testing.expectEqual(@as(usize, 2 + 122), f.payload.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.payload[2..]));
+}
+
 test "rejects protocol violations" {
     const gpa = testing.allocator;
-    const cases = [_][]const u8{
-        "\x81\x85abcd12345", // masked server frame
-        "\xc1\x01a", // RSV1 set
-        "\x80\x01a", // continuation with no message
-        "\x09\x01a", // fragmented ping
-        "\x83\x01a", // reserved opcode
-        "\x81\x02\xc3\x28", // invalid UTF-8 text
+    const Case = struct { input: []const u8, code: u16 };
+    const cases = [_]Case{
+        .{ .input = "\x81\x85abcd12345", .code = 1002 }, // masked server frame
+        .{ .input = "\xc1\x01a", .code = 1002 }, // RSV1 set
+        .{ .input = "\x80\x01a", .code = 1002 }, // continuation with no message
+        .{ .input = "\x09\x01a", .code = 1002 }, // fragmented ping
+        .{ .input = "\x83\x01a", .code = 1002 }, // reserved opcode
+        .{ .input = "\x81\x02\xc3\x28", .code = 1007 }, // invalid UTF-8 text
+        .{ .input = "\x88\x01\x03", .code = 1002 }, // 1-byte close payload
+        .{ .input = "\x88\x02\x03\xed", .code = 1002 }, // close code 1005
+        .{ .input = "\x88\x02\x03\xe7", .code = 1002 }, // close code 999
+        .{ .input = "\x88\x04\x03\xe8\xc3\x28", .code = 1007 }, // bad UTF-8 reason
     };
-    for (cases) |input| {
-        var reader: Io.Reader = .fixed(input);
+    for (cases) |c| {
+        var reader: Io.Reader = .fixed(c.input);
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         var conn: Conn = .init(gpa, testing.io, &reader, &out.writer);
         defer conn.deinit();
         try testing.expectError(error.ProtocolError, conn.readMessage());
-        try testing.expectEqual(Conn.State.closed, conn.state);
+        try testing.expectEqual(State.closed, conn.state());
+        try testing.expectEqual(@as(?u16, null), conn.close_code);
+        var it: TestFrameIterator = .{ .bytes = out.written(), .gpa = gpa };
+        defer it.deinit();
+        const f = (try it.next()).?;
+        try testing.expectEqual(Opcode.close, f.opcode);
+        try testing.expectEqual(c.code, std.mem.readInt(u16, f.payload[0..2], .big));
     }
 }
 
@@ -679,6 +903,30 @@ test "enforces max_message_len across fragments" {
     conn.max_message_len = 7;
     defer conn.deinit();
     try testing.expectError(error.MessageTooLong, conn.readMessage());
+}
+
+test "frees the read buffer after a large message" {
+    const gpa = testing.allocator;
+    const big = try gpa.alloc(u8, retained_buffer_limit + 1);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    const f1 = try testFrame(gpa, true, .binary, big);
+    defer gpa.free(f1);
+    const f2 = try testFrame(gpa, true, .text, "small");
+    defer gpa.free(f2);
+    try input.appendSlice(gpa, f1);
+    try input.appendSlice(gpa, f2);
+    var reader: Io.Reader = .fixed(input.items);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var conn: Conn = .init(gpa, testing.io, &reader, &out.writer);
+    defer conn.deinit();
+    _ = (try conn.readMessage()).?;
+    try testing.expect(conn.message.capacity > retained_buffer_limit);
+    _ = (try conn.readMessage()).?;
+    try testing.expect(conn.message.capacity <= retained_buffer_limit);
 }
 
 test wsUrlFromHttp {

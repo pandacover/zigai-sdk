@@ -75,6 +75,16 @@ Server `error` events come back from `next()` like any other event. Parse them w
 
 If the server refuses the upgrade, `connect` fails with the usual status errors (`error.Authentication`, `error.RateLimit`...). Pass `SocketOptions{ .error_info = &info }` to get the message.
 
+Text frames that are not valid events do not end the session. Realtime `next()` skips them and counts them in `conn.socket.invalid_events`. Live `next()` returns them as `.raw`.
+
+## Threads and timeouts
+
+One thread can block in `next()` while other threads call `send()` (for example to stream microphone audio). All frames, including automatic pong and close replies, are written under one lock. Do not call `next()` from two threads at once.
+
+`SocketOptions.handshake_timeout_ms` (default 30 s) bounds the upgrade, and `close_timeout_ms` (default 2 s) bounds how long `deinit` waits for the server's close reply. For your own read timeout, call `conn.interrupt()` from another thread to wake a blocked `next()`.
+
+Sockets reuse the client's `std.http.Client`, so the CA bundle and proxy settings load once.
+
 ## Not yet ported
 
 Automatic reconnects (openai-node's `reconnect` option), Azure deployment routing, and the browser-only WebRTC helpers. Events are pull-based (`next()`) rather than callback-based.

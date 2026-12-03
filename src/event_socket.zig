@@ -28,6 +28,10 @@ pub const SocketOptions = struct {
     /// the client's base URL. Credentials are sent to it, so only use URLs
     /// you trust. Like openai-node's `buildRealtimeURL`.
     url: ?[]const u8 = null,
+    /// Gives up on the upgrade response after this long. 0 waits forever.
+    handshake_timeout_ms: u64 = 30_000,
+    /// How long `deinit` waits for the server's close reply. 0 skips it.
+    close_timeout_ms: u64 = 2_000,
 };
 
 /// One server event. Owns its memory; call `deinit`.
@@ -75,11 +79,17 @@ pub const Event = struct {
 /// Parses a text frame into an `Event`. Fails unless it is a JSON object
 /// with a string `type`.
 pub fn parseEvent(gpa: Allocator, text: []const u8) error{ OutOfMemory, InvalidResponse }!Event {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    // Copy the frame once into the arena and let the parsed strings point
+    // into that copy, so large audio deltas are not held twice.
+    var parsed: std.json.Parsed(std.json.Value) = .{ .arena = try gpa.create(std.heap.ArenaAllocator), .value = undefined };
+    parsed.arena.* = .init(gpa);
+    errdefer parsed.deinit();
+    const arena = parsed.arena.allocator();
+    const raw = try arena.dupe(u8, text);
+    parsed.value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{ .allocate = .alloc_if_needed }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
     };
-    errdefer parsed.deinit();
     const obj = switch (parsed.value) {
         .object => |o| o,
         else => return error.InvalidResponse,
@@ -88,7 +98,6 @@ pub fn parseEvent(gpa: Allocator, text: []const u8) error{ OutOfMemory, InvalidR
         .string => |s| s,
         else => return error.InvalidResponse,
     };
-    const raw = try parsed.arena.allocator().dupe(u8, text);
     return .{ .parsed = parsed, .type = t, .raw = raw };
 }
 
@@ -99,6 +108,10 @@ pub const EventSocket = struct {
     conn: *websocket.Conn,
     /// Set when opened with `open`; freed by `deinit`.
     owned: ?*websocket.Socket = null,
+    /// How many text frames `next` skipped because they were not a JSON
+    /// object with a string `type`. openai-node reports these through its
+    /// `error` listener and keeps reading; so does `next`.
+    invalid_events: usize = 0,
 
     /// Opens a socket to `url` with the client's auth headers.
     pub fn open(client: *Client, url: []const u8, options: SocketOptions) (websocket.ConnectError)!EventSocket {
@@ -111,6 +124,11 @@ pub const EventSocket = struct {
             .headers = headers.items,
             .max_message_len = options.max_message_len,
             .error_info = options.error_info,
+            // Share the client's HTTP client so the CA bundle and proxy
+            // settings are loaded once. A custom transport has none.
+            .http_client = if (client.std_transport) |st| &st.client else null,
+            .handshake_timeout_ms = options.handshake_timeout_ms,
+            .close_timeout_ms = options.close_timeout_ms,
         });
         return .{ .gpa = client.gpa, .conn = &s.conn, .owned = s };
     }
@@ -143,14 +161,29 @@ pub const EventSocket = struct {
         return self.conn.readMessage();
     }
 
-    /// Reads and parses the next text event. Binary frames are skipped.
+    /// Reads and parses the next text event. Binary frames are skipped, and
+    /// so are text frames that are not valid events (counted in
+    /// `invalid_events`), so one bad frame does not end the session.
     /// Returns null once the server closes the socket.
     pub fn next(self: *EventSocket) Error!?Event {
         while (try self.conn.readMessage()) |msg| {
             if (msg.opcode != .text) continue;
-            return try parseEvent(self.gpa, msg.data);
+            return parseEvent(self.gpa, msg.data) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidResponse => {
+                    self.invalid_events += 1;
+                    continue;
+                },
+            };
         }
         return null;
+    }
+
+    /// Wakes a thread blocked in `next` by shutting the TCP stream down.
+    /// Use it to apply your own read timeout. Thread-safe. No effect on
+    /// sockets made with `fromConn`.
+    pub fn interrupt(self: *EventSocket) void {
+        if (self.owned) |s| s.interrupt();
     }
 
     /// Starts the closing handshake with code 1000.
@@ -329,6 +362,8 @@ test "EventSocket sends JSON and reads events" {
     defer server.deinit();
     try server.queueText("{\"type\":\"a\"}");
     try server.queueFrame(true, .binary, "skip me");
+    try server.queueText("not json");
+    try server.queueText("{\"no_type\":1}");
     try server.queueText("{\"type\":\"b\"}");
     try server.queueFrame(true, .close, "\x03\xe8");
 
@@ -342,6 +377,7 @@ test "EventSocket sends JSON and reads events" {
     var e2 = (try sock.next()).?;
     defer e2.deinit();
     try testing.expect(e2.is("b"));
+    try testing.expectEqual(@as(usize, 2), sock.invalid_events);
     try testing.expectEqual(@as(?Event, null), try sock.next());
     try testing.expectEqual(@as(?u16, 1000), sock.closeCode());
 

@@ -13,8 +13,12 @@
 //! defer conn.deinit();
 //! try conn.send(zigai.live.SessionStartEvent{ .session = .{ .model = "gpt-live-1" } });
 //! while (try conn.next()) |msg| switch (msg) {
-//!     .event => |ev| { defer ev.deinit(); ... },
-//!     .raw => |bytes| { ... },
+//!     .event => |event| {
+//!         var ev = event;
+//!         defer ev.deinit();
+//!         ...
+//!     },
+//!     .raw => |r| { ... },
 //! };
 //! ```
 
@@ -74,8 +78,10 @@ fn sessionPath(gpa: Allocator, session_id: []const u8, suffix: []const u8) error
     return std.mem.concat(gpa, u8, &.{ "/live/sessions/", seg, suffix });
 }
 
-/// A message from a Live socket. JSON events become `event`. Binary frames
-/// and text that is not JSON become `raw`, like openai-node's `raw` event.
+/// A message from a Live socket. Valid events become `event`. Binary frames,
+/// text that is not JSON, and JSON that is not a usable event (no string
+/// `type`, or a reserved type name) become `raw`, so one bad frame never
+/// ends the session.
 pub const Message = union(enum) {
     event: Event,
     /// Valid until the next `next` call.
@@ -119,30 +125,28 @@ pub const Connection = struct {
         return self.socket.conn.writeBinary(data);
     }
 
-    /// The next message, or null once the socket closes. Fails with
-    /// `InvalidResponse` for JSON that is not an object with a string
-    /// `type`, or that uses a reserved type name.
+    /// The next message, or null once the socket closes.
     pub fn next(self: *Connection) event_socket.Error!?Message {
         const msg = (try self.socket.nextMessage()) orelse return null;
         if (msg.opcode != .text) return .{ .raw = .{ .data = msg.data, .binary = true } };
+        const raw: Message = .{ .raw = .{ .data = msg.data, .binary = false } };
 
-        const ev = event_socket.parseEvent(self.socket.gpa, msg.data) catch |err| switch (err) {
+        var ev = event_socket.parseEvent(self.socket.gpa, msg.data) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidResponse => {
-                // Not JSON at all: hand it over as raw text.
-                const valid = std.json.validate(self.socket.gpa, msg.data) catch return error.OutOfMemory;
-                if (!valid) return .{ .raw = .{ .data = msg.data, .binary = false } };
-                return error.InvalidResponse;
-            },
+            error.InvalidResponse => return raw,
         };
         for (reserved_types) |r| {
             if (std.mem.eql(u8, ev.type, r)) {
-                var e = ev;
-                e.deinit();
-                return error.InvalidResponse;
+                ev.deinit();
+                return raw;
             }
         }
         return .{ .event = ev };
+    }
+
+    /// Wakes a thread blocked in `next`. See `EventSocket.interrupt`.
+    pub fn interrupt(self: *Connection) void {
+        self.socket.interrupt();
     }
 
     pub fn close(self: *Connection) event_socket.Error!void {
@@ -609,7 +613,9 @@ test "connection returns events and raw messages" {
     defer m5.event.deinit();
     try testing.expectEqualStrings("nope", (try m5.event.as(ErrorEvent)).@"error".message);
 
-    try testing.expectError(error.InvalidResponse, conn.next());
+    // A reserved type name comes back raw instead of ending the session.
+    const m6 = (try conn.next()).?;
+    try testing.expectEqualStrings("{\"type\":\"open\"}", m6.raw.data);
     try testing.expectEqual(@as(?Message, null), try conn.next());
 
     const sent = try server.sentTexts();
