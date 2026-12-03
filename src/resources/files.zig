@@ -245,3 +245,21 @@ test "files waitForProcessing times out" {
     const files: Files = .{ .client = &client };
     try testing.expectError(error.ProcessingTimeout, files.waitForProcessing("file-abc", .{ .poll_interval_ms = 5, .max_wait_ms = 1 }, .{}));
 }
+
+fn createAllocFailures(gpa: std.mem.Allocator) !void {
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try mock.reply(.{ .body = file_json });
+    try mock.reply(.{ .body = "bytes" });
+    var client = try Client.init(gpa, testing.io, .{ .api_key = "k", .transport = mock.transport() });
+    defer client.deinit();
+    const files: Files = .{ .client = &client };
+    const f = try files.create(.{ .file = .{ .filename = "a", .data = "b" }, .purpose = .batch }, .{});
+    f.deinit();
+    const bytes = try files.content("file-abc", .{});
+    gpa.free(bytes);
+}
+
+test "files create and content do not leak on allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, createAllocFailures, .{});
+}

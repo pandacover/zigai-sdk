@@ -152,7 +152,11 @@ fn appendForm(gpa: Allocator, out: *std.ArrayList(u8), boundary: []const u8, com
         .optional => if (value) |v| try appendForm(gpa, out, boundary, key, v),
         .@"struct" => try appendFields(gpa, out, boundary, key, value),
         .@"union" => switch (value) {
-            inline else => |v| try appendForm(gpa, out, boundary, key, v),
+            // A tag with no payload, like `.auto`, is sent as its name.
+            inline else => |v, tag| if (@TypeOf(v) == void)
+                try appendText(gpa, out, boundary, key, @tagName(tag))
+            else
+                try appendForm(gpa, out, boundary, key, v),
         },
         .pointer => |p| if (p.size == .slice and p.child != u8) {
             for (value) |item| try appendForm(gpa, out, boundary, key ++ "[]", item);
@@ -290,6 +294,7 @@ test encodeForm {
         include: ?[]const []const u8 = null,
         expires_after: ?struct { anchor: []const u8 = "created_at", seconds: u32 } = null,
         ref: ?union(enum) { file: File, id: []const u8 } = null,
+        mode: ?union(enum) { auto, custom: u8 } = null,
     };
     const form = try encodeForm(testing.allocator, "B", Params{
         .file = .{ .filename = "a\"b.jsonl", .data = "{}\n", .content_type = "application/jsonl" },
@@ -299,6 +304,7 @@ test encodeForm {
         .include = &.{"logprobs"},
         .expires_after = .{ .seconds = 3600 },
         .ref = .{ .id = "v_1" },
+        .mode = .auto,
     });
     defer form.deinit(testing.allocator);
     try testing.expectEqualStrings("multipart/form-data; boundary=B", form.content_type);
@@ -311,6 +317,7 @@ test encodeForm {
         "--B\r\nContent-Disposition: form-data; name=\"expires_after[anchor]\"\r\n\r\ncreated_at\r\n" ++
         "--B\r\nContent-Disposition: form-data; name=\"expires_after[seconds]\"\r\n\r\n3600\r\n" ++
         "--B\r\nContent-Disposition: form-data; name=\"ref\"\r\n\r\nv_1\r\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\nauto\r\n" ++
         "--B--\r\n", form.body);
 }
 

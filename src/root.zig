@@ -18,6 +18,9 @@ pub const embeddings = @import("resources/embeddings.zig");
 pub const models = @import("resources/models.zig");
 pub const files = @import("resources/files.zig");
 pub const uploads = @import("resources/uploads.zig");
+pub const images = @import("resources/images.zig");
+pub const audio = @import("resources/audio.zig");
+pub const videos = @import("resources/videos.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
