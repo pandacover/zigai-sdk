@@ -1,16 +1,14 @@
 //! Small helpers shared by the files and media endpoints: multipart form
-//! encoding, query strings and cursor pages.
-//!
-//! This is a local seam. The names match the planned shared helpers
-//! (`multipart.File`, `pagination.CursorPage`, `query.withQuery`,
-//! `Client.postMultipart`), so these can be swapped for them later with
-//! no change to the endpoint APIs.
+//! encoding and binary downloads. Cursor pages and query strings come from
+//! the shared `pagination.zig` and `query.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Client = @import("../Client.zig");
 const transport = @import("../transport.zig");
 const sse = @import("../sse.zig");
+const pagination = @import("../pagination.zig");
+const query = @import("../query.zig");
 
 /// A file to upload in a multipart request. `data` is borrowed.
 pub const File = struct {
@@ -20,76 +18,13 @@ pub const File = struct {
     content_type: ?[]const u8 = null,
 };
 
-pub const Order = enum { asc, desc };
+pub const Order = pagination.Order;
+pub const CursorParams = pagination.CursorParams;
+pub const CursorPage = pagination.CursorPage;
 
-/// Common cursor params for list endpoints.
-pub const CursorParams = struct {
-    after: ?[]const u8 = null,
-    limit: ?u32 = null,
-    order: ?Order = null,
-};
-
-/// A page from a cursor-paginated list endpoint.
-pub fn CursorPage(comptime T: type) type {
-    return struct {
-        object: []const u8 = "list",
-        data: []const T,
-        has_more: bool = false,
-        first_id: ?[]const u8 = null,
-        last_id: ?[]const u8 = null,
-    };
-}
-
-// Query strings
-
-/// Returns `path` with `params` appended as a query string. Null fields are
-/// skipped, enums use their tag name and slices repeat as `key[]=v`.
-/// Caller owns the result.
-pub fn withQuery(gpa: Allocator, path: []const u8, params: anytype) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, path);
-    var first = std.mem.findScalar(u8, path, '?') == null;
-    inline for (comptime std.meta.fieldNames(@TypeOf(params))) |name| {
-        try appendQuery(gpa, &out, &first, name, @field(params, name));
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn appendQuery(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, comptime key: []const u8, value: anytype) Allocator.Error!void {
-    const V = @TypeOf(value);
-    switch (@typeInfo(V)) {
-        .optional => if (value) |v| try appendQuery(gpa, out, first, key, v),
-        .pointer => |p| if (p.size == .slice and p.child != u8) {
-            for (value) |item| try appendQuery(gpa, out, first, key ++ "[]", item);
-            return;
-        } else {
-            try appendPair(gpa, out, first, key, value);
-        },
-        else => {
-            var buf: [scalar_buf_len]u8 = undefined;
-            try appendPair(gpa, out, first, key, scalarText(&buf, value));
-        },
-    }
-}
-
-fn appendPair(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, key: []const u8, value: []const u8) Allocator.Error!void {
-    try out.append(gpa, if (first.*) '?' else '&');
-    first.* = false;
-    try percentEncode(gpa, out, key);
-    try out.append(gpa, '=');
-    try percentEncode(gpa, out, value);
-}
-
-fn percentEncode(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
-    for (s) |c| {
-        if (std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "-._~", c) != null) {
-            try out.append(gpa, c);
-        } else {
-            try out.print(gpa, "%{X:0>2}", .{c});
-        }
-    }
-}
+/// Returns `path` with `params` appended as a query string (shared
+/// `query.withQuery`). Caller owns the result.
+pub const withQuery = query.withQuery;
 
 /// Fits any f64 printed with `{d}` (up to about 330 chars) and any int.
 const scalar_buf_len = 512;
@@ -347,7 +282,7 @@ test withQuery {
         .include = @as([]const []const u8, &.{ "x", "y" }),
     });
     defer testing.allocator.free(q);
-    try testing.expectEqualStrings("/files?after=file%20a%26b&limit=20&order=desc&include%5B%5D=x&include%5B%5D=y", q);
+    try testing.expectEqualStrings("/files?after=file%20a%26b&limit=20&order=desc&include[]=x&include[]=y", q);
 
     const empty = try withQuery(testing.allocator, "/files", CursorParams{});
     defer testing.allocator.free(empty);

@@ -12,7 +12,7 @@ pub fn main(init: std.process.Init) !void {
 
     var client = try zigai.Client.initFromEnv(init.gpa, init.io, init.environ_map, .{});
     defer client.deinit();
-    const realtime: rt.Realtime = .{ .client = &client };
+    const realtime = client.realtime();
 
     var conn = try realtime.connect(.{ .model = "gpt-realtime" }, .{});
     defer conn.deinit();

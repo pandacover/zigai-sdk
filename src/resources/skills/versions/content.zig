@@ -10,7 +10,7 @@ pub const Content = struct {
     client: *Client,
 
     /// Download a skill version zip bundle.
-    pub fn retrieve(self: Content, skill_id: []const u8, version: []const u8, opts: Client.RequestOptions) Client.Error![]u8 {
+    pub fn retrieve(self: Content, skill_id: []const u8, version: []const u8, opts: Client.RequestOptions) common.DownloadError![]u8 {
         const path = try common.buildPath(self.client.gpa, "/skills/{}/versions/{}/content", .{ skill_id, version });
         defer self.client.gpa.free(path);
         return common.getBytes(self.client, path, opts);

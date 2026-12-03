@@ -10,7 +10,7 @@ pub fn main(init: std.process.Init) !void {
 
     var client = try zigai.Client.initFromEnv(init.gpa, init.io, init.environ_map, .{});
     defer client.deinit();
-    const beta: zigai.beta.Beta = .{ .client = &client };
+    const beta = client.beta();
 
     const assistant = try beta.assistants().create(.{
         .model = "gpt-4o-mini",

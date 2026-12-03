@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Client = @import("../Client.zig");
+const media_util = @import("media_util.zig");
 
 /// A page of results from a list endpoint. Covers openai-node's `Page`,
 /// `CursorPage`, `ConversationCursorPage`, `NextCursorPage` and `TokenPage`.
@@ -176,21 +177,15 @@ fn escape(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8, is_key: bool) 
     }
 }
 
-/// GETs `path` and returns the raw body (for zip downloads). Caller frees.
-pub fn getBytes(client: *Client, path: []const u8, opts: Client.RequestOptions) Client.Error![]u8 {
-    var extra: std.ArrayList(std.http.Header) = .empty;
-    defer extra.deinit(client.gpa);
-    try extra.append(client.gpa, .{ .name = "Accept", .value = "application/binary" });
-    try extra.appendSlice(client.gpa, opts.extra_headers);
-    var o = opts;
-    o.extra_headers = extra.items;
-    const res = try client.send(.GET, path, null, o);
+/// Errors from binary downloads, shared with the files and media endpoints.
+pub const DownloadError = media_util.DownloadError;
+
+/// GETs `path` and returns the raw body (for zip downloads), up to
+/// `media_util.default_max_download` bytes. Caller frees.
+pub fn getBytes(client: *Client, path: []const u8, opts: Client.RequestOptions) DownloadError![]u8 {
+    const res = try media_util.sendAccept(client, .GET, path, null, "application/binary", opts);
     defer res.close();
-    return res.readAll(client.gpa, Client.max_body_len) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => error.InvalidResponse,
-        error.ReadFailed => error.ApiConnection,
-    };
+    return media_util.readDownload(client, res, media_util.default_max_download);
 }
 
 /// POSTs `params` as multipart/form-data. `File` fields become file parts,

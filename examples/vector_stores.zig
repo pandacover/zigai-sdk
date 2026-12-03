@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
 
     var client = try zigai.Client.initFromEnv(init.gpa, init.io, init.environ_map, .{});
     defer client.deinit();
-    const vs: zigai.vector_stores.VectorStores = .{ .client = &client };
+    const vs = client.vectorStores();
 
     const store = try vs.create(.{ .name = "zigai example" }, .{});
     defer store.deinit();

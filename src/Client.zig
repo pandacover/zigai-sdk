@@ -263,6 +263,39 @@ pub fn fineTuning(self: *Client) @import("resources/fine_tuning.zig").FineTuning
 pub fn evals(self: *Client) @import("resources/evals.zig").Evals {
     return .{ .client = self };
 }
+pub fn files(self: *Client) @import("resources/files.zig").Files {
+    return .{ .client = self };
+}
+pub fn uploads(self: *Client) @import("resources/uploads.zig").Uploads {
+    return .{ .client = self };
+}
+pub fn images(self: *Client) @import("resources/images.zig").Images {
+    return .{ .client = self };
+}
+pub fn audio(self: *Client) @import("resources/audio.zig").Audio {
+    return .{ .client = self };
+}
+pub fn videos(self: *Client) @import("resources/videos.zig").Videos {
+    return .{ .client = self };
+}
+pub fn vectorStores(self: *Client) @import("resources/vector_stores.zig").VectorStores {
+    return .{ .client = self };
+}
+pub fn containers(self: *Client) @import("resources/containers.zig").Containers {
+    return .{ .client = self };
+}
+pub fn conversations(self: *Client) @import("resources/conversations.zig").Conversations {
+    return .{ .client = self };
+}
+pub fn beta(self: *Client) @import("resources/beta.zig").Beta {
+    return .{ .client = self };
+}
+pub fn realtime(self: *Client) @import("resources/realtime.zig").Realtime {
+    return .{ .client = self };
+}
+pub fn live(self: *Client) @import("resources/live.zig").Live {
+    return .{ .client = self };
+}
 
 // Core request plumbing.
 
@@ -1085,4 +1118,16 @@ test "unwrapWebhook uses the client secret" {
     var no_secret = try testClient(&mock, .{});
     defer no_secret.deinit();
     try testing.expectError(error.MissingWebhookSecret, no_secret.verifyWebhook(payload, headers, null, .{ .now_s = 100 }));
+}
+
+test "resource accessors share the client" {
+    var mock: transport_mod.MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    var client = try init(testing.allocator, testing.io, .{ .api_key = "k", .transport = mock.transport() });
+    defer client.deinit();
+    try testing.expect(client.files().client == &client);
+    try testing.expect(client.beta().client == &client);
+    try testing.expect(client.vectorStores().client == &client);
+    try testing.expect(client.realtime().client == &client);
+    try testing.expect(client.fineTuning().client == &client);
 }

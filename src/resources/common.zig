@@ -2,37 +2,21 @@
 //! resources: list pages, query strings, path building, the
 //! `OpenAI-Beta: assistants=v2` header and status polling.
 //!
-//! The page and query shapes match the planned `pagination.zig` and
-//! `query.zig` so these can be swapped for the shared versions later.
+//! Pages and query strings come from the shared `pagination.zig` and
+//! `query.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Client = @import("../Client.zig");
+const pagination = @import("../pagination.zig");
+const query_mod = @import("../query.zig");
 
 pub const Error = Client.Error;
 pub const RequestOptions = Client.RequestOptions;
 
-pub const Order = enum { asc, desc };
-
-/// A cursor-paginated list, like openai-node's `CursorPage<T>`.
-/// Fetch the next page with `after = last_id`.
-pub fn CursorPage(comptime T: type) type {
-    return struct {
-        object: []const u8 = "list",
-        data: []const T,
-        has_more: bool = false,
-        first_id: ?[]const u8 = null,
-        last_id: ?[]const u8 = null,
-    };
-}
-
-/// A list without cursors, like openai-node's `Page<T>`.
-pub fn Page(comptime T: type) type {
-    return struct {
-        object: []const u8 = "list",
-        data: []const T,
-    };
-}
+pub const Order = pagination.Order;
+pub const CursorPage = pagination.CursorPage;
+pub const Page = pagination.Page;
 
 /// Common cursor list parameters.
 pub const ListParams = struct {
@@ -84,66 +68,8 @@ pub fn path(gpa: Allocator, comptime fmt: []const u8, args: anytype) Error![]u8 
     return out.toOwnedSlice(gpa);
 }
 
-/// Returns `path?key=value&...` for the non-null fields of `params`.
-/// Enums use their tag name, bools are `true`/`false` and slices of
-/// strings repeat as `key[]=v`. Caller owns the result.
-pub fn withQuery(gpa: Allocator, base: []const u8, params: anytype) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, base);
-    var first = true;
-    const P = @TypeOf(params);
-    if (P == @TypeOf(null) or P == void) return out.toOwnedSlice(gpa);
-    inline for (comptime std.meta.fieldNames(P)) |name| {
-        try appendField(gpa, &out, &first, name, @field(params, name));
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn appendField(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, comptime name: []const u8, value: anytype) Allocator.Error!void {
-    const V = @TypeOf(value);
-    switch (@typeInfo(V)) {
-        .optional => if (value) |v| try appendField(gpa, out, first, name, v),
-        .null => {},
-        .bool => try appendPair(gpa, out, first, name, if (value) "true" else "false"),
-        .int, .comptime_int => {
-            var buf: [32]u8 = undefined;
-            try appendPair(gpa, out, first, name, std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable);
-        },
-        .@"enum" => try appendPair(gpa, out, first, name, @tagName(value)),
-        .pointer => |p| {
-            const is_string = p.child == u8 or switch (@typeInfo(p.child)) {
-                .array => |arr| arr.child == u8,
-                else => false,
-            };
-            if (is_string) {
-                const str: []const u8 = value;
-                try appendPair(gpa, out, first, name, str);
-            } else {
-                for (value) |item| try appendField(gpa, out, first, name ++ "[]", item);
-            }
-        },
-        else => @compileError("unsupported query field type " ++ @typeName(V)),
-    }
-}
-
-fn appendPair(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, name: []const u8, value: []const u8) Allocator.Error!void {
-    try out.append(gpa, if (first.*) '?' else '&');
-    first.* = false;
-    try escape(gpa, out, name);
-    try out.append(gpa, '=');
-    try escape(gpa, out, value);
-}
-
-fn escape(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
-    for (s) |c| {
-        if (std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "-._~", c) != null) {
-            try out.append(gpa, c);
-        } else {
-            try out.print(gpa, "%{X:0>2}", .{c});
-        }
-    }
-}
+/// Returns `base` with `params` as a query string (shared `query.withQuery`).
+pub const withQuery = query_mod.withQuery;
 
 /// Sends requests for one resource, adding the beta header when needed.
 pub const Api = struct {
@@ -314,7 +240,7 @@ test withQuery {
     };
     const s = try withQuery(testing.allocator, "/x", Q{ .after = "a b&c", .limit = 5, .order = .desc, .include = &.{ "k.v", "z" }, .flag = true });
     defer testing.allocator.free(s);
-    try testing.expectEqualStrings("/x?after=a%20b%26c&limit=5&order=desc&include%5B%5D=k.v&include%5B%5D=z&flag=true", s);
+    try testing.expectEqualStrings("/x?after=a%20b%26c&limit=5&order=desc&include[]=k.v&include[]=z&flag=true", s);
 
     const e = try withQuery(testing.allocator, "/x", Q{});
     defer testing.allocator.free(e);
@@ -328,7 +254,7 @@ test withQuery {
 test "withQuery accepts string literals" {
     const s = try withQuery(testing.allocator, "/x", .{ .after = "x", .include = &[_][]const u8{ "a", "b" } });
     defer testing.allocator.free(s);
-    try testing.expectEqualStrings("/x?after=x&include%5B%5D=a&include%5B%5D=b", s);
+    try testing.expectEqualStrings("/x?after=x&include[]=a&include[]=b", s);
 }
 
 test pollDelayMs {

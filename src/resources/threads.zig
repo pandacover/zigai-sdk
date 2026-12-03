@@ -855,7 +855,7 @@ test "runs create sends include as query and polls to requires_action" {
     try testing.expectEqualStrings("add", call.function.name);
 
     const r = mock.requests.items;
-    try testing.expectEqualStrings("https://api.openai.com/v1/threads/thread_1/runs?include%5B%5D=step_details.tool_calls%5B%2A%5D.file_search.results%5B%2A%5D.content", r[0].url);
+    try testing.expectEqualStrings("https://api.openai.com/v1/threads/thread_1/runs?include[]=step_details.tool_calls%5B%2A%5D.file_search.results%5B%2A%5D.content", r[0].url);
     try testing.expectEqualStrings(
         \\{"assistant_id":"asst_1","additional_messages":[{"role":"user","content":"Add 1 and 2"}],"truncation_strategy":{"type":"last_messages","last_messages":4}}
     , r[0].body.?);

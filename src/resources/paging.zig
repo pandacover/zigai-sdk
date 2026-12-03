@@ -1,119 +1,26 @@
 //! List and query helpers shared by the batch, fine-tuning and eval
 //! resources.
 //!
-//! The names and shapes match the planned `pagination.zig` / `query.zig`
-//! from the client infrastructure work (`CursorPage(T)`, `Page(T)`,
-//! `withQuery`), so these can be swapped for the shared versions later.
+//! Paging and query encoding come from the shared `pagination.zig` and
+//! `query.zig`; this file keeps the resource-specific bits.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Client = @import("../Client.zig");
+const pagination = @import("../pagination.zig");
+const query = @import("../query.zig");
 
 /// String to string map, like openai-node's `Shared.Metadata`.
 pub const Metadata = std.json.ArrayHashMap([]const u8);
 
-pub const Order = enum { asc, desc };
-
-/// A cursor-paginated list, like openai-node's `CursorPage<T>`.
-pub fn CursorPage(comptime T: type) type {
-    return struct {
-        object: []const u8 = "list",
-        data: []const T,
-        has_more: bool = false,
-        first_id: ?[]const u8 = null,
-        last_id: ?[]const u8 = null,
-    };
-}
-
-/// A plain list with no cursor, like openai-node's `Page<T>`.
-pub fn Page(comptime T: type) type {
-    return struct {
-        object: []const u8 = "list",
-        data: []const T,
-    };
-}
-
-/// Returns an owned `path?a=b&c=d` built from the fields of `params`.
-/// Null fields are skipped, enums use their tag name, slices repeat as
-/// `key[]=v`, and `Metadata` maps become `key[k]=v`.
-pub fn withQuery(gpa: Allocator, path: []const u8, params: anytype) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, path);
-    var first = std.mem.findScalar(u8, path, '?') == null;
-    inline for (@typeInfo(@TypeOf(params)).@"struct".field_names) |f_name| {
-        try appendField(gpa, &out, &first, f_name, @field(params, f_name));
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn appendField(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, comptime key: []const u8, value: anytype) Allocator.Error!void {
-    const T = @TypeOf(value);
-    switch (@typeInfo(T)) {
-        .optional => if (value) |v| try appendField(gpa, out, first, key, v),
-        .pointer => |p| if (p.size == .slice and p.child == u8) {
-            try appendPair(gpa, out, first, key, value);
-        } else if (p.size == .slice) {
-            for (value) |item| try appendField(gpa, out, first, key ++ "[]", item);
-        } else {
-            try appendField(gpa, out, first, key, value.*);
-        },
-        .@"enum" => try appendPair(gpa, out, first, key, @tagName(value)),
-        .bool => try appendPair(gpa, out, first, key, if (value) "true" else "false"),
-        .int, .comptime_int => {
-            var buf: [32]u8 = undefined;
-            try appendPair(gpa, out, first, key, std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable);
-        },
-        .@"struct" => if (T == Metadata) {
-            var it = value.map.iterator();
-            while (it.next()) |e| {
-                try sep(gpa, out, first);
-                try appendKey(gpa, out, key);
-                try out.append(gpa, '[');
-                try appendEncoded(gpa, out, e.key_ptr.*);
-                try out.append(gpa, ']');
-                try out.append(gpa, '=');
-                try appendEncoded(gpa, out, e.value_ptr.*);
-            }
-        } else @compileError("withQuery: unsupported struct field " ++ key),
-        else => @compileError("withQuery: unsupported field type for " ++ key),
-    }
-}
-
-fn sep(gpa: Allocator, out: *std.ArrayList(u8), first: *bool) Allocator.Error!void {
-    try out.append(gpa, if (first.*) '?' else '&');
-    first.* = false;
-}
-
-fn appendPair(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, key: []const u8, value: []const u8) Allocator.Error!void {
-    try sep(gpa, out, first);
-    try appendKey(gpa, out, key);
-    try out.append(gpa, '=');
-    try appendEncoded(gpa, out, value);
-}
-
-/// Keys keep `[` and `]` literal, like the shared `query.zig`.
-fn appendKey(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
-    for (s) |c| {
-        if (c == '[' or c == ']') try out.append(gpa, c) else try appendEncoded(gpa, out, &.{c});
-    }
-}
-
-fn appendEncoded(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
-    for (s) |c| {
-        if (std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "-._~", c) != null) {
-            try out.append(gpa, c);
-        } else {
-            try out.print(gpa, "%{X:0>2}", .{c});
-        }
-    }
-}
+pub const Order = pagination.Order;
+pub const CursorPage = pagination.CursorPage;
+pub const Page = pagination.Page;
+pub const withQuery = query.withQuery;
 
 /// GETs `path` with `params` as the query and parses a `CursorPage(T)`.
 pub fn getList(client: *Client, comptime T: type, path: []const u8, params: anytype, opts: Client.RequestOptions) Client.Error!std.json.Parsed(CursorPage(T)) {
-    const full = try withQuery(client.gpa, path, params);
-    defer client.gpa.free(full);
-    return client.request(CursorPage(T), .GET, full, null, opts);
+    return client.getList(T, path, params, opts);
 }
 
 /// Builds `fmt` with each `{s}` replaced by the next id, percent-encoded

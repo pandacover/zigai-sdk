@@ -1015,7 +1015,7 @@ def emit_class(g, f, c):
             sig.append('params: %s' % ptype)
         sig.append('opts: Client.RequestOptions')
         ret = zig_ret(g, f, m)
-        rtype = 'Client.Error![]u8' if m['binary'] else 'Client.Error!std.json.Parsed(%s)' % ret
+        rtype = 'common.DownloadError![]u8' if m['binary'] else 'Client.Error!std.json.Parsed(%s)' % ret
         lines.append('    pub fn %s(%s) %s {' % (method_name(m['name']), ', '.join(sig), rtype))
         # path
         tmpl = re.sub(r'\$\{\w+\}', '{}', m['path'])

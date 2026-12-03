@@ -25,8 +25,8 @@ WebSocket connections use a small RFC 6455 client in `src/websocket.zig`. It sen
 Get the resources from a client like this:
 
 ```zig
-var realtime: zigai.realtime.Realtime = .{ .client = &client };
-var live: zigai.live.Live = .{ .client = &client };
+var realtime = client.realtime();
+var live = client.live();
 ```
 
 ## Realtime example

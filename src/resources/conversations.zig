@@ -234,7 +234,7 @@ test "conversation items" {
     (try items.delete("conv_1", "msg_1", .{})).deinit();
 
     const r = mock.requests.items;
-    try testing.expectEqualStrings("https://api.openai.com/v1/conversations/conv_1/items?include%5B%5D=message.output_text.logprobs", r[0].url);
+    try testing.expectEqualStrings("https://api.openai.com/v1/conversations/conv_1/items?include[]=message.output_text.logprobs", r[0].url);
     try testing.expectEqualStrings(
         \\{"items":[{"type":"message","role":"user","content":"Hi"}]}
     , r[0].body.?);
