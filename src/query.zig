@@ -31,7 +31,15 @@ fn appendValue(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, key: []con
     switch (@typeInfo(T)) {
         .optional => if (value) |v| try appendValue(gpa, out, first, key, v),
         .null => {},
-        .@"struct" => |info| {
+        .@"struct" => |info| if (comptime isJsonMap(T)) {
+            // `std.json.ArrayHashMap(V)`, e.g. metadata: `key[k]=v`.
+            var it = value.map.iterator();
+            while (it.next()) |e| {
+                const sub = if (key.len == 0) try gpa.dupe(u8, e.key_ptr.*) else try std.fmt.allocPrint(gpa, "{s}[{s}]", .{ key, e.key_ptr.* });
+                defer gpa.free(sub);
+                try appendValue(gpa, out, first, sub, e.value_ptr.*);
+            }
+        } else {
             inline for (info.field_names) |name| {
                 const sub = if (key.len == 0) name else blk: {
                     // Nested keys are rare; build them on the heap.
@@ -71,6 +79,12 @@ fn appendValue(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, key: []con
         .void => {},
         else => @compileError("query: unsupported type " ++ @typeName(T)),
     }
+}
+
+/// True for `std.json.ArrayHashMap(V)`.
+pub fn isJsonMap(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasField(T, "map") and @hasDecl(T, "jsonParse") and
+        T == std.json.ArrayHashMap(@FieldType(@FieldType(T, "map").KV, "value"));
 }
 
 fn appendPair(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, key: []const u8, value: []const u8) Allocator.Error!void {
@@ -127,6 +141,15 @@ test "withQuery appends to an existing query and nests structs" {
     const q = try withQuery(testing.allocator, "/x?a=1", .{ .metadata = .{ .k = "v" }, .n = 1.5 });
     defer testing.allocator.free(q);
     try testing.expectEqualStrings("/x?a=1&metadata[k]=v&n=1.5", q);
+}
+
+test "withQuery encodes std.json.ArrayHashMap as key[k]=v" {
+    var md: std.json.ArrayHashMap([]const u8) = .{};
+    defer md.deinit(testing.allocator);
+    try md.map.put(testing.allocator, "team", "a b");
+    const q = try withQuery(testing.allocator, "/jobs", .{ .metadata = @as(?std.json.ArrayHashMap([]const u8), md) });
+    defer testing.allocator.free(q);
+    try testing.expectEqualStrings("/jobs?metadata[team]=a%20b", q);
 }
 
 test "withQuery does not leak on allocation failure" {

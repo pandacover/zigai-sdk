@@ -17,6 +17,7 @@ const pagination = @import("pagination.zig");
 const query = @import("query.zig");
 const multipart = @import("multipart.zig");
 const log = @import("log.zig");
+const webhooks = @import("webhooks.zig");
 
 pub const version = "0.1.0";
 pub const default_base_url = "https://api.openai.com/v1";
@@ -439,6 +440,27 @@ pub fn postMultipart(self: *Client, comptime T: type, path: []const u8, params: 
     return self.request(T, .POST, path, form.body, o);
 }
 
+/// `webhooks.verifySignature` using `secret`, or the client's
+/// `webhook_secret` when null.
+pub fn verifyWebhook(self: *const Client, payload: []const u8, headers: []const std.http.Header, secret: ?[]const u8, options: webhooks.Options) webhooks.Error!void {
+    const s = secret orelse self.webhook_secret orelse return error.MissingWebhookSecret;
+    return webhooks.verifySignature(self.io, payload, headers, s, options);
+}
+
+/// `webhooks.unwrap` using `secret`, or the client's `webhook_secret` when
+/// null. `T` is usually `webhooks.Event`.
+pub fn unwrapWebhook(
+    self: *const Client,
+    comptime T: type,
+    payload: []const u8,
+    headers: []const std.http.Header,
+    secret: ?[]const u8,
+    options: webhooks.Options,
+) (webhooks.Error || Allocator.Error || error{InvalidResponse})!std.json.Parsed(T) {
+    const s = secret orelse self.webhook_secret orelse return error.MissingWebhookSecret;
+    return webhooks.unwrap(T, self.gpa, self.io, payload, headers, s, options);
+}
+
 pub fn encodeJson(gpa: Allocator, value: anytype) Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(gpa, value, .{ .emit_null_optional_fields = false });
 }
@@ -822,4 +844,31 @@ test "request parses a large body from the stream" {
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, big_len), parsed.value.data.len);
     try testing.expectError(error.InvalidResponse, client.request(Out, .GET, "/x", null, .{}));
+}
+
+test "unwrapWebhook uses the client secret" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    var client = try testClient(&mock, .{ .webhook_secret = "plain" });
+    defer client.deinit();
+    const payload = "{\"id\":\"evt_1\",\"type\":\"batch.completed\",\"data\":{\"id\":\"batch_1\"}}";
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, "wh_1.100." ++ payload, "plain");
+    var sig: [44]u8 = undefined;
+    const enc = std.base64.standard.Encoder.encode(&sig, &mac);
+    const sig_header = try std.fmt.allocPrint(testing.allocator, "v1,{s}", .{enc});
+    defer testing.allocator.free(sig_header);
+    const headers: []const std.http.Header = &.{
+        .{ .name = "webhook-id", .value = "wh_1" },
+        .{ .name = "webhook-timestamp", .value = "100" },
+        .{ .name = "webhook-signature", .value = sig_header },
+    };
+    const ev = try client.unwrapWebhook(webhooks.Event, payload, headers, null, .{ .now_s = 100 });
+    defer ev.deinit();
+    try testing.expectEqualStrings("batch.completed", ev.value.type);
+    try testing.expectError(error.InvalidWebhookSignature, client.verifyWebhook(payload, headers, "other", .{ .now_s = 100 }));
+
+    var no_secret = try testClient(&mock, .{});
+    defer no_secret.deinit();
+    try testing.expectError(error.MissingWebhookSecret, no_secret.verifyWebhook(payload, headers, null, .{ .now_s = 100 }));
 }

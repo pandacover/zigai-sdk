@@ -125,7 +125,14 @@ pub const Form = struct {
         switch (@typeInfo(T)) {
             .optional => if (value) |v| try self.addValue(key, v),
             .null, .void => {},
-            .@"struct" => |info| inline for (info.field_names) |name| {
+            .@"struct" => |info| if (comptime @import("query.zig").isJsonMap(T)) {
+                var it = value.map.iterator();
+                while (it.next()) |e| {
+                    const sub = try std.fmt.allocPrint(gpa, "{s}[{s}]", .{ key, e.key_ptr.* });
+                    defer gpa.free(sub);
+                    try self.addValue(sub, e.value_ptr.*);
+                }
+            } else inline for (info.field_names) |name| {
                 if (key.len == 0) {
                     try self.addValue(name, @field(value, name));
                 } else {

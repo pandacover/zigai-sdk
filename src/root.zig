@@ -17,6 +17,7 @@ pub const pagination = @import("pagination.zig");
 pub const CursorPage = pagination.CursorPage;
 pub const multipart = @import("multipart.zig");
 pub const log = @import("log.zig");
+pub const webhooks = @import("webhooks.zig");
 
 pub const chat = @import("resources/chat.zig");
 pub const responses = @import("resources/responses.zig");
