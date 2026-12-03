@@ -19,9 +19,32 @@ pub const default_base_url = "https://api.openai.com/v1";
 /// Largest non-streaming response body we will buffer.
 pub const max_body_len = 64 * 1024 * 1024;
 
+/// Supplies an API key (or OAuth access token) for each request, like
+/// passing a function as `apiKey` in openai-node. It is called before every
+/// attempt, including retries, so it can return a freshly refreshed token.
+pub const ApiKeyProvider = struct {
+    ctx: ?*anyopaque = null,
+    /// Returns a non-empty key owned by the caller (allocated with `gpa`).
+    /// Return `error.ApiKeyUnavailable` when no key can be produced.
+    getFn: *const fn (ctx: ?*anyopaque, gpa: Allocator) GetError![]u8,
+
+    pub const GetError = error{ApiKeyUnavailable} || Allocator.Error || Io.Cancelable;
+
+    pub fn get(self: ApiKeyProvider, gpa: Allocator) GetError![]u8 {
+        const key = try self.getFn(self.ctx, gpa);
+        if (key.len == 0) {
+            gpa.free(key);
+            return error.ApiKeyUnavailable;
+        }
+        return key;
+    }
+};
+
 pub const Options = struct {
     /// Defaults to `OPENAI_API_KEY` when using `initFromEnv`.
     api_key: ?[]const u8 = null,
+    /// Called for a key before every request. Takes precedence over `api_key`.
+    api_key_provider: ?ApiKeyProvider = null,
     /// Sent as `OpenAI-Organization`. Env: `OPENAI_ORG_ID`.
     organization: ?[]const u8 = null,
     /// Sent as `OpenAI-Project`. Env: `OPENAI_PROJECT_ID`.
@@ -48,7 +71,9 @@ pub const Error = errors.Error || Allocator.Error || Io.Cancelable;
 
 gpa: Allocator,
 io: Io,
+/// Static key. Empty when `api_key_provider` is set.
 api_key: []const u8,
+api_key_provider: ?ApiKeyProvider,
 organization: ?[]const u8,
 project: ?[]const u8,
 base_url: []const u8,
@@ -57,9 +82,12 @@ default_headers: []const std.http.Header,
 transport: transport_mod.Transport,
 std_transport: ?*transport_mod.StdTransport,
 
-/// Creates a client. `options.api_key` is required.
+/// Creates a client. `options.api_key` or `options.api_key_provider` is required.
 pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
-    const api_key = options.api_key orelse return error.MissingApiKey;
+    const api_key: []const u8 = if (options.api_key_provider != null)
+        ""
+    else
+        options.api_key orelse return error.MissingApiKey;
     var std_transport: ?*transport_mod.StdTransport = null;
     const t = options.transport orelse blk: {
         const st = try gpa.create(transport_mod.StdTransport);
@@ -71,6 +99,7 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
         .gpa = gpa,
         .io = io,
         .api_key = api_key,
+        .api_key_provider = options.api_key_provider,
         .organization = options.organization,
         .project = options.project,
         .base_url = std.mem.trimEnd(u8, options.base_url orelse default_base_url, "/"),
@@ -130,8 +159,8 @@ pub fn send(
     const url = try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ self.base_url, path });
     defer self.gpa.free(url);
 
-    const auth = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.api_key});
-    defer self.gpa.free(auth);
+    var auth: ?[]u8 = null;
+    defer if (auth) |a| self.gpa.free(a);
 
     const max_retries = opts.max_retries orelse self.max_retries;
     var retries_remaining = max_retries;
@@ -142,9 +171,16 @@ pub fn send(
 
     while (true) {
         headers.clearRetainingCapacity();
+        // A provider is asked again on every attempt so retries pick up a
+        // refreshed token, matching openai-node.
+        if (auth == null or self.api_key_provider != null) {
+            if (auth) |a| self.gpa.free(a);
+            auth = null;
+            auth = try self.authorization();
+        }
         const retry_count = std.fmt.bufPrint(&retry_count_buf, "{d}", .{max_retries - retries_remaining}) catch unreachable;
         try headers.appendSlice(self.gpa, &.{
-            .{ .name = "Authorization", .value = auth },
+            .{ .name = "Authorization", .value = auth.? },
             .{ .name = "Accept", .value = "application/json" },
             .{ .name = "User-Agent", .value = "zigai-sdk/" ++ version },
             .{ .name = "X-Stainless-Retry-Count", .value = retry_count },
@@ -269,6 +305,15 @@ pub fn pathSegment(gpa: Allocator, segment: []const u8) error{ OutOfMemory, Inva
     return out.toOwnedSlice(gpa);
 }
 
+/// Builds the `Authorization` header value. Caller owns the result.
+fn authorization(self: *Client) Error![]u8 {
+    const provider = self.api_key_provider orelse
+        return std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.api_key});
+    const key = try provider.get(self.gpa);
+    defer self.gpa.free(key);
+    return std.fmt.allocPrint(self.gpa, "Bearer {s}", .{key});
+}
+
 fn retryDelayMs(self: *Client, headers: []const std.http.Header, retries_remaining: u32, max_retries: u32) u64 {
     var rnd: [8]u8 = undefined;
     self.io.random(&rnd);
@@ -358,6 +403,68 @@ test "send sets auth and default headers" {
     try testing.expectEqualStrings("0", req.header("X-Stainless-Retry-Count").?);
     // Per-request header overrides the client default.
     try testing.expectEqualStrings("b", req.header("X-Custom").?);
+}
+
+const CountingProvider = struct {
+    calls: u32 = 0,
+    fail: bool = false,
+
+    fn get(ctx: ?*anyopaque, gpa: Allocator) ApiKeyProvider.GetError![]u8 {
+        const self: *CountingProvider = @ptrCast(@alignCast(ctx.?));
+        if (self.fail) return error.ApiKeyUnavailable;
+        self.calls += 1;
+        return std.fmt.allocPrint(gpa, "sk-dyn-{d}", .{self.calls});
+    }
+
+    fn provider(self: *CountingProvider) ApiKeyProvider {
+        return .{ .ctx = self, .getFn = get };
+    }
+};
+
+test "api_key_provider is called before every attempt" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .status = 500, .headers = &.{.{ .name = "retry-after-ms", .value = "1" }} });
+    try mock.reply(.{ .body = "{}" });
+    try mock.reply(.{ .body = "{}" });
+    var p: CountingProvider = .{};
+    // No static key needed when a provider is set; it also wins over one.
+    var client = try init(testing.allocator, testing.io, .{
+        .api_key = "sk-static",
+        .api_key_provider = p.provider(),
+        .transport = mock.transport(),
+    });
+    defer client.deinit();
+
+    (try client.send(.GET, "/models", null, .{})).close();
+    (try client.send(.GET, "/models", null, .{})).close();
+    try testing.expectEqual(@as(u32, 3), p.calls);
+    try testing.expectEqualStrings("Bearer sk-dyn-1", mock.requests.items[0].header("Authorization").?);
+    try testing.expectEqualStrings("Bearer sk-dyn-2", mock.requests.items[1].header("Authorization").?);
+    try testing.expectEqualStrings("Bearer sk-dyn-3", mock.requests.items[2].header("Authorization").?);
+}
+
+test "api_key_provider errors stop the request" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    var p: CountingProvider = .{ .fail = true };
+    var client = try init(testing.allocator, testing.io, .{ .api_key_provider = p.provider(), .transport = mock.transport() });
+    defer client.deinit();
+    try testing.expectError(error.ApiKeyUnavailable, client.send(.GET, "/models", null, .{}));
+    try testing.expectEqual(@as(usize, 0), mock.requests.items.len);
+}
+
+test "api_key_provider returning an empty key is rejected" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    const Empty = struct {
+        fn get(_: ?*anyopaque, gpa: Allocator) ApiKeyProvider.GetError![]u8 {
+            return gpa.alloc(u8, 0);
+        }
+    };
+    var client = try init(testing.allocator, testing.io, .{ .api_key_provider = .{ .getFn = Empty.get }, .transport = mock.transport() });
+    defer client.deinit();
+    try testing.expectError(error.ApiKeyUnavailable, client.send(.GET, "/models", null, .{}));
 }
 
 test "send retries 429 and 5xx then succeeds" {

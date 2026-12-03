@@ -17,6 +17,10 @@ pub const responses = @import("resources/responses.zig");
 pub const embeddings = @import("resources/embeddings.zig");
 pub const models = @import("resources/models.zig");
 
+/// Sign in with ChatGPT (OAuth with the user's ChatGPT plan).
+pub const chatgpt_auth = @import("auth/chatgpt.zig");
+pub const ApiKeyProvider = Client.ApiKeyProvider;
+
 test {
     @import("std").testing.refAllDecls(@This());
 }

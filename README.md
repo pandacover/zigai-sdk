@@ -17,6 +17,8 @@ Requires Zig 0.17.1 or newer.
 | Auto retries (2 by default) on 408, 409, 429, 5xx and connection errors, with `retry-after`, `retry-after-ms`, `x-should-retry` and exponential backoff with jitter | Same, in `retry.zig` |
 | `BadRequestError`, `AuthenticationError`, `RateLimitError`... | `error.BadRequest`, `error.Authentication`, `error.RateLimit`... plus `ErrorInfo` for message, type, code, param and request id |
 | `Stream<T>` over server-sent events | `sse.Stream(T)` |
+| `apiKey: async () => fetchKey()` (called before each request) | `.api_key_provider = .{ .ctx = ..., .getFn = ... }` |
+| Sign in with ChatGPT (OpenAI's open-source token sharing flow) | `chatgpt_auth.SignIn`, `.CallbackServer`, `.Session` |
 | Per-request options | `RequestOptions{ .max_retries, .extra_headers, .error_info }` |
 
 ## Install
@@ -77,6 +79,57 @@ const res = client.models().retrieve("nope", .{ .error_info = &info }) catch |er
 };
 ```
 
+### Fetching a key per request
+
+Pass `api_key_provider` instead of `api_key`. It runs before every attempt, retries included, so it can hand back a freshly rotated key or token.
+
+```zig
+const Vault = struct {
+    fn get(ctx: ?*anyopaque, gpa: std.mem.Allocator) zigai.ApiKeyProvider.GetError![]u8 {
+        _ = ctx;
+        return gpa.dupe(u8, "sk-from-my-vault");
+    }
+};
+var client = try zigai.Client.init(gpa, io, .{ .api_key_provider = .{ .getFn = Vault.get } });
+```
+
+Return `error.ApiKeyUnavailable` if no key can be produced. The request then fails with that error.
+
+### Sign in with ChatGPT
+
+Lets users run requests on their own ChatGPT plan, using [OpenAI's open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). The first sign-in uses `client_id=dynamic_agent_client`, and OpenAI issues your app its own `oaiapp_` client id. It is saved in the credentials and reused for later sign-ins. Never reuse another app's client id.
+
+```zig
+const siwc = zigai.chatgpt_auth;
+
+// 1. Listen first, then show the URL.
+var server = try siwc.CallbackServer.listen(io, siwc.default_port);
+defer server.deinit(io);
+var sign_in = try siwc.SignIn.init(gpa, io, .{ .app_name = "My App", .host_id = host_id });
+defer sign_in.deinit();
+std.debug.print("Open: {s}\n", .{sign_in.url});
+
+// 2. Wait for the redirect and exchange the code.
+var cb = try server.wait(io, &sign_in);
+defer cb.deinit(gpa);
+const creds = try sign_in.exchange(io, http.transport(), &cb, .{});
+try creds.save(gpa, io, dir, "auth.json"); // atomic, 0600
+
+// 3. Use it. The session refreshes the token before it expires.
+var session = try siwc.Session.init(gpa, io, creds, .{});
+defer session.deinit();
+var client = try zigai.Client.init(gpa, io, .{ .api_key_provider = session.apiKeyProvider() });
+```
+
+- `host_id` comes from `siwc.newHostId(io)`. Create it once per machine and keep it.
+- `exchange` fails with `error.PlanUsageNotGranted` unless the user granted `chatgpt.tokens.use.direct`.
+- `error.ReauthRequired` means the tokens are dead. Sign in again with `.client_id = creds.client_id`.
+- Refresh tokens rotate. Pass `.on_update` to `Session.init` to save each new set.
+- The ID token's `iss`, `aud`, `exp` and `nonce` are checked. Its signature is not, since it comes straight from the token endpoint over TLS (OpenID Connect Core 3.1.3.7).
+- OpenAI limits plan usage to open-source and local personal projects, plus approved apps. Check their terms before you ship.
+
+See `examples/chatgpt_sign_in.zig` for a full program.
+
 ### Testing your code
 
 `transport.MockTransport` lets you queue canned responses and inspect the requests the client sent. Pass it as `.transport` in the client options.
@@ -90,6 +143,7 @@ zig build run-chat_stream
 zig build run-responses
 zig build run-embeddings
 zig build run-models
+zig build run-chatgpt_sign_in   # no API key needed
 ```
 
 ## Tests
