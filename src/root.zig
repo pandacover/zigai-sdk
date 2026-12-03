@@ -18,6 +18,8 @@ pub const CursorPage = pagination.CursorPage;
 pub const multipart = @import("multipart.zig");
 pub const log = @import("log.zig");
 pub const webhooks = @import("webhooks.zig");
+pub const websocket = @import("websocket.zig");
+pub const event_socket = @import("event_socket.zig");
 
 pub const chat = @import("resources/chat.zig");
 pub const responses = @import("resources/responses.zig");
@@ -33,6 +35,8 @@ pub const resource_util = @import("resources/resource_util.zig");
 /// Sign in with ChatGPT (OAuth with the user's ChatGPT plan).
 pub const chatgpt_auth = @import("auth/chatgpt.zig");
 pub const ApiKeyProvider = Client.ApiKeyProvider;
+pub const realtime = @import("resources/realtime.zig");
+pub const live = @import("resources/live.zig");
 
 test {
     _ = @import("resources/tests/compile_all.zig");

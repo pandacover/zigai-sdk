@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
-    const examples = [_][]const u8{ "chat", "chat_stream", "responses", "embeddings", "models", "chatgpt_sign_in" };
+    const examples = [_][]const u8{ "chat", "chat_stream", "responses", "embeddings", "models", "chatgpt_sign_in", "realtime" };
     const examples_step = b.step("examples", "Build all examples");
     inline for (examples) |name| {
         const exe = b.addExecutable(.{
