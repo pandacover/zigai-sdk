@@ -22,6 +22,9 @@ pub const max_body_len = 64 * 1024 * 1024;
 pub const Options = struct {
     /// Defaults to `OPENAI_API_KEY` when using `initFromEnv`.
     api_key: ?[]const u8 = null,
+    /// Used by the admin endpoints (`client.admin()`). Env: `OPENAI_ADMIN_KEY`.
+    /// A client may be created with only this key.
+    admin_api_key: ?[]const u8 = null,
     /// Sent as `OpenAI-Organization`. Env: `OPENAI_ORG_ID`.
     organization: ?[]const u8 = null,
     /// Sent as `OpenAI-Project`. Env: `OPENAI_PROJECT_ID`.
@@ -42,13 +45,20 @@ pub const RequestOptions = struct {
     extra_headers: []const std.http.Header = &.{},
     /// Filled with details when the request fails with an API error.
     error_info: ?*errors.ErrorInfo = null,
+    /// Which key goes in the `Authorization` header.
+    auth: Auth = .api_key,
 };
+
+/// Authentication schemes, like openai-node's `bearerAuth` and
+/// `adminAPIKeyAuth`.
+pub const Auth = enum { api_key, admin_api_key };
 
 pub const Error = errors.Error || Allocator.Error || Io.Cancelable;
 
 gpa: Allocator,
 io: Io,
-api_key: []const u8,
+api_key: ?[]const u8,
+admin_api_key: ?[]const u8,
 organization: ?[]const u8,
 project: ?[]const u8,
 base_url: []const u8,
@@ -57,9 +67,9 @@ default_headers: []const std.http.Header,
 transport: transport_mod.Transport,
 std_transport: ?*transport_mod.StdTransport,
 
-/// Creates a client. `options.api_key` is required.
+/// Creates a client. `options.api_key` or `options.admin_api_key` is required.
 pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
-    const api_key = options.api_key orelse return error.MissingApiKey;
+    if (options.api_key == null and options.admin_api_key == null) return error.MissingApiKey;
     var std_transport: ?*transport_mod.StdTransport = null;
     const t = options.transport orelse blk: {
         const st = try gpa.create(transport_mod.StdTransport);
@@ -70,7 +80,8 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
     return .{
         .gpa = gpa,
         .io = io,
-        .api_key = api_key,
+        .api_key = options.api_key,
+        .admin_api_key = options.admin_api_key,
         .organization = options.organization,
         .project = options.project,
         .base_url = std.mem.trimEnd(u8, options.base_url orelse default_base_url, "/"),
@@ -82,11 +93,12 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Error!Client {
 }
 
 /// Like `init`, but fills unset options from `OPENAI_API_KEY`,
-/// `OPENAI_BASE_URL`, `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID`.
+/// `OPENAI_ADMIN_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID`.
 /// The returned client borrows strings from `env`.
 pub fn initFromEnv(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options) Error!Client {
     var o = options;
     if (o.api_key == null) o.api_key = env.get("OPENAI_API_KEY");
+    if (o.admin_api_key == null) o.admin_api_key = env.get("OPENAI_ADMIN_KEY");
     if (o.base_url == null) o.base_url = env.get("OPENAI_BASE_URL");
     if (o.organization == null) o.organization = env.get("OPENAI_ORG_ID");
     if (o.project == null) o.project = env.get("OPENAI_PROJECT_ID");
@@ -115,6 +127,21 @@ pub fn embeddings(self: *Client) @import("resources/embeddings.zig").Embeddings 
 pub fn models(self: *Client) @import("resources/models.zig").Models {
     return .{ .client = self };
 }
+pub fn admin(self: *Client) @import("resources/admin/admin.zig").Admin {
+    return .{ .client = self };
+}
+pub fn skills(self: *Client) @import("resources/skills/skills.zig").Skills {
+    return .{ .client = self };
+}
+pub fn safety(self: *Client) @import("resources/safety/safety.zig").Safety {
+    return .{ .client = self };
+}
+pub fn decisions(self: *Client) @import("resources/decisions.zig").Decisions {
+    return .{ .client = self };
+}
+pub fn contentProvenanceChecks(self: *Client) @import("resources/content_provenance_checks.zig").ContentProvenanceChecks {
+    return .{ .client = self };
+}
 
 // Core request plumbing.
 
@@ -130,7 +157,11 @@ pub fn send(
     const url = try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ self.base_url, path });
     defer self.gpa.free(url);
 
-    const auth = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.api_key});
+    const key = switch (opts.auth) {
+        .api_key => self.api_key,
+        .admin_api_key => self.admin_api_key,
+    } orelse return error.MissingApiKey;
+    const auth = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{key});
     defer self.gpa.free(auth);
 
     const max_retries = opts.max_retries orelse self.max_retries;
@@ -323,7 +354,7 @@ test "initFromEnv reads OPENAI_* variables" {
     defer mock.deinit();
     var client = try initFromEnv(testing.allocator, testing.io, &env, .{ .transport = mock.transport() });
     defer client.deinit();
-    try testing.expectEqualStrings("sk-env", client.api_key);
+    try testing.expectEqualStrings("sk-env", client.api_key.?);
     try testing.expectEqualStrings("http://localhost:8080/v1", client.base_url);
     try testing.expectEqualStrings("org-1", client.organization.?);
     try testing.expectEqualStrings("proj-1", client.project.?);
@@ -331,7 +362,7 @@ test "initFromEnv reads OPENAI_* variables" {
     // Explicit options win over the environment.
     var client2 = try initFromEnv(testing.allocator, testing.io, &env, .{ .api_key = "sk-explicit", .transport = mock.transport() });
     defer client2.deinit();
-    try testing.expectEqualStrings("sk-explicit", client2.api_key);
+    try testing.expectEqualStrings("sk-explicit", client2.api_key.?);
 }
 
 test "send sets auth and default headers" {
