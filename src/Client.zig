@@ -163,7 +163,7 @@ pub fn send(
         }) catch |err| switch (err) {
             error.ApiConnection => {
                 if (retries_remaining > 0) {
-                    try self.sleepBeforeRetry(&.{}, retries_remaining, max_retries);
+                    try self.sleepMs(self.retryDelayMs(&.{}, retries_remaining, max_retries));
                     retries_remaining -= 1;
                     continue;
                 }
@@ -176,21 +176,25 @@ pub fn send(
         if (res.status >= 200 and res.status < 300) return res;
 
         if (retries_remaining > 0 and retry.shouldRetry(res.status, res.headers)) {
+            const delay = self.retryDelayMs(res.headers, retries_remaining, max_retries);
             // Drain the (small) error body so the connection can be reused.
             _ = res.body.discardRemaining() catch {};
-            const delay_headers = try copyHeaders(self.gpa, res.headers);
-            defer freeHeaders(self.gpa, delay_headers);
             res.close();
-            try self.sleepBeforeRetry(delay_headers, retries_remaining, max_retries);
+            try self.sleepMs(delay);
             retries_remaining -= 1;
             continue;
         }
 
         defer res.close();
+        // Always read the body: it fills ErrorInfo and lets the connection
+        // be reused. A read failure just leaves the message empty.
+        const err_body: ?[]u8 = res.readAll(self.gpa, 1024 * 1024) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed, error.StreamTooLong => null,
+        };
+        defer if (err_body) |b| self.gpa.free(b);
         if (opts.error_info) |info| {
-            const err_body = res.readAll(self.gpa, 1024 * 1024) catch "";
-            defer if (err_body.len > 0) self.gpa.free(err_body);
-            try info.set(self.gpa, res.status, err_body, res.header("x-request-id"));
+            try info.set(self.gpa, res.status, err_body orelse "", res.header("x-request-id"));
         }
         return errors.fromStatus(res.status);
     }
@@ -209,7 +213,8 @@ pub fn request(
     defer res.close();
     const bytes = res.readAll(self.gpa, max_body_len) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ApiConnection,
+        error.StreamTooLong => return error.InvalidResponse,
+        error.ReadFailed => return error.ApiConnection,
     };
     defer self.gpa.free(bytes);
     return std.json.parseFromSlice(T, self.gpa, bytes, .{
@@ -248,7 +253,10 @@ pub fn encodeJson(gpa: Allocator, value: anytype) Allocator.Error![]u8 {
 }
 
 /// Percent-encodes a path segment such as a model or response id.
-pub fn pathSegment(gpa: Allocator, segment: []const u8) Allocator.Error![]u8 {
+/// Rejects "", "." and "..", which would change the endpoint.
+pub fn pathSegment(gpa: Allocator, segment: []const u8) error{ OutOfMemory, InvalidPathSegment }![]u8 {
+    if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, ".."))
+        return error.InvalidPathSegment;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (segment) |c| {
@@ -261,11 +269,15 @@ pub fn pathSegment(gpa: Allocator, segment: []const u8) Allocator.Error![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-fn sleepBeforeRetry(self: *Client, headers: []const std.http.Header, retries_remaining: u32, max_retries: u32) Io.Cancelable!void {
+fn retryDelayMs(self: *Client, headers: []const std.http.Header, retries_remaining: u32, max_retries: u32) u64 {
     var rnd: [8]u8 = undefined;
     self.io.random(&rnd);
     const jitter = @as(f64, @floatFromInt(std.mem.readInt(u64, &rnd, .little) >> 11)) / @as(f64, 1 << 53);
-    const ms = retry.delayMs(headers, retries_remaining, max_retries, jitter);
+    const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+    return retry.delayMs(headers, retries_remaining, max_retries, jitter, now_ms);
+}
+
+fn sleepMs(self: *Client, ms: u64) Io.Cancelable!void {
     if (ms == 0) return;
     try self.io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
 }
@@ -281,33 +293,6 @@ fn appendOverriding(gpa: Allocator, list: *std.ArrayList(std.http.Header), extra
         }
         try list.append(gpa, h);
     }
-}
-
-fn copyHeaders(gpa: Allocator, headers: []const std.http.Header) Allocator.Error![]std.http.Header {
-    const out = try gpa.alloc(std.http.Header, headers.len);
-    var n: usize = 0;
-    errdefer {
-        for (out[0..n]) |h| {
-            gpa.free(h.name);
-            gpa.free(h.value);
-        }
-        gpa.free(out);
-    }
-    for (headers) |h| {
-        const name = try gpa.dupe(u8, h.name);
-        errdefer gpa.free(name);
-        out[n] = .{ .name = name, .value = try gpa.dupe(u8, h.value) };
-        n += 1;
-    }
-    return out;
-}
-
-fn freeHeaders(gpa: Allocator, headers: []std.http.Header) void {
-    for (headers) |h| {
-        gpa.free(h.name);
-        gpa.free(h.value);
-    }
-    gpa.free(headers);
 }
 
 // Tests
@@ -378,7 +363,7 @@ test "send sets auth and default headers" {
 test "send retries 429 and 5xx then succeeds" {
     var mock: MockTransport = .init(testing.allocator);
     defer mock.deinit();
-    const fast: []const std.http.Header = &.{.{ .name = "retry-after-ms", .value = "0" }};
+    const fast: []const std.http.Header = &.{.{ .name = "retry-after-ms", .value = "1" }};
     try mock.reply(.{ .status = 429, .headers = fast });
     try mock.reply(.{ .status = 503, .headers = fast });
     try mock.reply(.{ .body = "{}" });
@@ -394,7 +379,7 @@ test "send retries 429 and 5xx then succeeds" {
 test "send retries connection errors" {
     var mock: MockTransport = .init(testing.allocator);
     defer mock.deinit();
-    try mock.reply(.{ .fail = true });
+    try mock.reply(.{ .fail = error.ApiConnection });
     try mock.reply(.{ .body = "{}" });
     var client = try testClient(&mock, .{});
     defer client.deinit();
@@ -408,7 +393,7 @@ test "send gives up after max_retries and reports error info" {
     var mock: MockTransport = .init(testing.allocator);
     defer mock.deinit();
     const h: []const std.http.Header = &.{
-        .{ .name = "retry-after-ms", .value = "0" },
+        .{ .name = "retry-after-ms", .value = "1" },
         .{ .name = "x-request-id", .value = "req_abc" },
     };
     const body =
@@ -445,4 +430,46 @@ test pathSegment {
     const s = try pathSegment(testing.allocator, "ft:gpt-4o:my org/x");
     defer testing.allocator.free(s);
     try testing.expectEqualStrings("ft:gpt-4o:my%20org%2Fx", s);
+    try testing.expectError(error.InvalidPathSegment, pathSegment(testing.allocator, ".."));
+    try testing.expectError(error.InvalidPathSegment, pathSegment(testing.allocator, "."));
+    try testing.expectError(error.InvalidPathSegment, pathSegment(testing.allocator, ""));
+}
+
+test "send does not retry setup errors" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .fail = error.InvalidUrl });
+    var client = try testClient(&mock, .{});
+    defer client.deinit();
+    try testing.expectError(error.InvalidUrl, client.send(.GET, "/models", null, .{}));
+    try testing.expectEqual(@as(usize, 1), mock.requests.items.len);
+}
+
+fn chatAllocFailures(gpa: Allocator) !void {
+    var mock: MockTransport = .init(gpa);
+    defer mock.deinit();
+    try mock.reply(.{ .status = 500, .headers = &.{.{ .name = "retry-after-ms", .value = "1" }}, .body = "oops" });
+    try mock.reply(.{ .body =
+        \\{"id":"c","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"logprobs":{"content":[]}}],"usage":{"total_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}
+    });
+    try mock.reply(.{ .status = 400, .headers = &.{.{ .name = "x-request-id", .value = "r" }}, .body = "{\"error\":{\"message\":\"bad\"}}" });
+    var client = try init(gpa, testing.io, .{ .api_key = "k", .transport = mock.transport() });
+    defer client.deinit();
+    const chat_mod = @import("resources/chat.zig");
+    const params: chat_mod.CreateParams = .{ .model = "m", .messages = &.{.user("hi")} };
+    const res = try client.chat().completions().create(params, .{});
+    res.deinit();
+    var info: errors.ErrorInfo = .{};
+    defer info.deinit();
+    if (client.chat().completions().create(params, .{ .error_info = &info })) |r| {
+        r.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.BadRequest => {},
+        else => |e| return e,
+    }
+}
+
+test "request does not leak on allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, chatAllocFailures, .{});
 }

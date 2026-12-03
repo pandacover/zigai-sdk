@@ -41,7 +41,12 @@ pub const Response = struct {
     }
 };
 
-pub const SendError = error{ApiConnection} || Allocator.Error || Io.Cancelable;
+/// `ApiConnection` is retried by the client; the others are not.
+pub const SendError = error{
+    ApiConnection,
+    InvalidUrl,
+    CertificateBundleLoadFailure,
+} || Allocator.Error || Io.Cancelable;
 
 pub const Transport = struct {
     ptr: *anyopaque,
@@ -94,7 +99,7 @@ pub const StdTransport = struct {
 
         // The Uri points into `url`, which must outlive the request.
         const url = try a.dupe(u8, req.url);
-        const uri = std.Uri.parse(url) catch return error.ApiConnection;
+        const uri = std.Uri.parse(url) catch return error.InvalidUrl;
 
         state.req = self.client.request(req.method, uri, .{
             .redirect_behavior = .unhandled,
@@ -142,6 +147,8 @@ pub const StdTransport = struct {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
+            error.UnsupportedUriScheme, error.UriMissingHost, error.InvalidHostName => error.InvalidUrl,
+            error.CertificateBundleLoadFailure => error.CertificateBundleLoadFailure,
             else => error.ApiConnection,
         };
     }
@@ -167,8 +174,8 @@ pub const MockTransport = struct {
         status: u16 = 200,
         headers: []const std.http.Header = &.{},
         body: []const u8 = "",
-        /// Simulate a connection failure instead of replying.
-        fail: bool = false,
+        /// Fail with this error instead of replying, e.g. `error.ApiConnection`.
+        fail: ?SendError = null,
     };
 
     pub const Recorded = struct {
@@ -221,21 +228,12 @@ pub const MockTransport = struct {
         const self: *MockTransport = @ptrCast(@alignCast(ptr));
         const gpa = self.gpa;
 
-        const headers = try gpa.alloc(std.http.Header, req.headers.len);
-        for (req.headers, headers) |src, *dst| {
-            dst.* = .{ .name = try gpa.dupe(u8, src.name), .value = try gpa.dupe(u8, src.value) };
-        }
-        try self.requests.append(gpa, .{
-            .method = req.method,
-            .url = try gpa.dupe(u8, req.url),
-            .headers = headers,
-            .body = if (req.body) |b| try gpa.dupe(u8, b) else null,
-        });
+        try self.record(req);
 
         if (self.next_reply >= self.replies.items.len) @panic("MockTransport: no reply queued");
         const r = self.replies.items[self.next_reply];
         self.next_reply += 1;
-        if (r.fail) return error.ApiConnection;
+        if (r.fail) |err| return err;
 
         const state = try gpa.create(State);
         state.* = .{
@@ -253,8 +251,112 @@ pub const MockTransport = struct {
         return &state.response;
     }
 
+    fn record(self: *MockTransport, req: Request) Allocator.Error!void {
+        const gpa = self.gpa;
+        try self.requests.ensureUnusedCapacity(gpa, 1);
+        const url = try gpa.dupe(u8, req.url);
+        errdefer gpa.free(url);
+        const body = if (req.body) |b| try gpa.dupe(u8, b) else null;
+        errdefer if (body) |b| gpa.free(b);
+        const headers = try gpa.alloc(std.http.Header, req.headers.len);
+        var n: usize = 0;
+        errdefer {
+            for (headers[0..n]) |h| {
+                gpa.free(h.name);
+                gpa.free(h.value);
+            }
+            gpa.free(headers);
+        }
+        for (req.headers) |src| {
+            const name = try gpa.dupe(u8, src.name);
+            errdefer gpa.free(name);
+            headers[n] = .{ .name = name, .value = try gpa.dupe(u8, src.value) };
+            n += 1;
+        }
+        self.requests.appendAssumeCapacity(.{ .method = req.method, .url = url, .headers = headers, .body = body });
+    }
+
     fn close(impl: *anyopaque) void {
         const state: *State = @ptrCast(@alignCast(impl));
         state.gpa.destroy(state);
     }
 };
+
+const testing = std.testing;
+
+/// Accepts one connection, reads the request head and body, then writes
+/// `response` and closes.
+fn serveOnce(server: *Io.net.Server, response: []const u8, got_request: *[4096]u8, got_len: *usize) void {
+    const io = testing.io;
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var reader = Io.net.Stream.Reader.init(stream, io, &rbuf);
+    var len: usize = 0;
+    // Read until the head ends, then the declared body.
+    while (std.mem.find(u8, got_request[0..len], "\r\n\r\n") == null) {
+        const b = reader.interface.takeByte() catch return;
+        got_request[len] = b;
+        len += 1;
+    }
+    if (std.mem.find(u8, got_request[0..len], "content-length: ") orelse std.mem.find(u8, got_request[0..len], "Content-Length: ")) |i| {
+        const end = std.mem.findPos(u8, got_request[0..len], i, "\r\n").?;
+        const n = std.fmt.parseInt(usize, got_request[i + 16 .. end], 10) catch return;
+        reader.interface.readSliceAll(got_request[len..][0..n]) catch return;
+        len += n;
+    }
+    got_len.* = len;
+    var wbuf: [256]u8 = undefined;
+    var writer = Io.net.Stream.Writer.init(stream, io, &wbuf);
+    writer.interface.writeAll(response) catch return;
+    writer.interface.flush() catch return;
+}
+
+test "StdTransport sends a request and streams a chunked body over real HTTP" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var got: [4096]u8 = undefined;
+    var got_len: usize = 0;
+    const thread = try std.Thread.spawn(.{}, serveOnce, .{ &server, "HTTP/1.1 201 Created\r\n" ++
+        "Content-Type: text/event-stream\r\nX-Request-Id: req_1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
+        "7\r\ndata: 1\r\n" ++ "6\r\n\n\ndata\r\n" ++ "5\r\n: 2\n\n\r\n" ++ "0\r\n\r\n", &got, &got_len });
+
+    var st: StdTransport = .init(testing.allocator, io);
+    defer st.deinit();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/v1/things", .{port});
+    defer testing.allocator.free(url);
+
+    const res = try st.transport().send(.{
+        .method = .POST,
+        .url = url,
+        .headers = &.{ .{ .name = "Authorization", .value = "Bearer sk" }, .{ .name = "Content-Type", .value = "application/json" } },
+        .body = "{\"a\":1}",
+    });
+    const body = res.readAll(testing.allocator, 1024);
+    const status = res.status;
+    const req_id = res.header("x-request-id");
+    try testing.expectEqualStrings("req_1", req_id.?);
+    res.close();
+    thread.join();
+
+    const b = try body;
+    defer testing.allocator.free(b);
+    try testing.expectEqual(@as(u16, 201), status);
+    try testing.expectEqualStrings("data: 1\n\ndata: 2\n\n", b);
+
+    const req = got[0..got_len];
+    try testing.expect(std.mem.startsWith(u8, req, "POST /v1/things HTTP/1.1\r\n"));
+    try testing.expect(std.mem.find(u8, req, "Authorization: Bearer sk\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, req, "\r\n\r\n{\"a\":1}"));
+}
+
+test "StdTransport maps a bad URL to InvalidUrl" {
+    var st: StdTransport = .init(testing.allocator, testing.io);
+    defer st.deinit();
+    try testing.expectError(error.InvalidUrl, st.transport().send(.{ .method = .GET, .url = "not a url", .headers = &.{} }));
+    try testing.expectError(error.InvalidUrl, st.transport().send(.{ .method = .GET, .url = "ftp://example.com/x", .headers = &.{} }));
+}

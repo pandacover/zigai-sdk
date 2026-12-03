@@ -46,14 +46,33 @@ pub const CreateEmbeddingResponse = struct {
     usage: ?Usage = null,
 };
 
-/// Raw shape used when we requested base64.
+/// A vector sent either as a JSON float array or as base64 little-endian
+/// f32s. Parsed straight into `[]f32` with no intermediate `Value` tree.
+const Vector = struct {
+    values: []f32,
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Vector {
+        switch (try source.peekNextTokenType()) {
+            .array_begin => return .{ .values = try std.json.innerParse([]f32, a, source, options) },
+            .string => {
+                const s = try std.json.innerParse([]const u8, a, source, options);
+                return .{ .values = decodeBase64(a, s) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidBase64 => return error.UnexpectedToken,
+                } };
+            },
+            else => return error.UnexpectedToken,
+        }
+    }
+};
+
 const RawResponse = struct {
     object: []const u8 = "list",
     model: []const u8,
     data: []const struct {
         index: u32 = 0,
         object: []const u8 = "embedding",
-        embedding: std.json.Value,
+        embedding: Vector,
     },
     usage: ?Usage = null,
 };
@@ -75,7 +94,7 @@ pub const Embeddings = struct {
             dst.* = .{
                 .index = src.index,
                 .object = src.object,
-                .embedding = try decodeVector(a, src.embedding),
+                .embedding = src.embedding.values,
             };
         }
         return .{
@@ -90,34 +109,17 @@ pub const Embeddings = struct {
     }
 };
 
-/// Accepts either a JSON float array or a base64 string of little-endian f32s.
-fn decodeVector(a: std.mem.Allocator, v: std.json.Value) Client.Error![]const f32 {
-    switch (v) {
-        .array => |arr| {
-            const out = try a.alloc(f32, arr.items.len);
-            for (arr.items, out) |item, *o| {
-                o.* = switch (item) {
-                    .float => |f| @floatCast(f),
-                    .integer => |i| @floatFromInt(i),
-                    else => return error.InvalidResponse,
-                };
-            }
-            return out;
-        },
-        .string => |s| {
-            const dec = std.base64.standard.Decoder;
-            const n = dec.calcSizeForSlice(s) catch return error.InvalidResponse;
-            if (n % 4 != 0) return error.InvalidResponse;
-            const bytes = try a.alloc(u8, n);
-            dec.decode(bytes, s) catch return error.InvalidResponse;
-            const out = try a.alloc(f32, n / 4);
-            for (out, 0..) |*o, i| {
-                o.* = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
-            }
-            return out;
-        },
-        else => return error.InvalidResponse,
+/// Decodes base64 little-endian f32s directly into the output slice.
+fn decodeBase64(a: std.mem.Allocator, s: []const u8) error{ OutOfMemory, InvalidBase64 }![]f32 {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(s) catch return error.InvalidBase64;
+    if (n % 4 != 0) return error.InvalidBase64;
+    const out = try a.alloc(f32, n / 4);
+    dec.decode(std.mem.sliceAsBytes(out), s) catch return error.InvalidBase64;
+    if (@import("builtin").cpu.arch.endian() == .big) {
+        for (out) |*f| f.* = @bitCast(@byteSwap(@as(u32, @bitCast(f.*))));
     }
+    return out;
 }
 
 const testing = std.testing;
@@ -146,7 +148,7 @@ test "embeddings accepts float arrays and batch input" {
     var mock: MockTransport = .init(testing.allocator);
     defer mock.deinit();
     try mock.reply(.{ .body =
-        \\{"object":"list","model":"m","data":[{"index":0,"embedding":[0.5,1]},{"index":1,"embedding":[-1.25,0]}]}
+        \\{"object":"list","model":"m","data":[{"index":0,"embedding":[0.5,1]},{"index":1,"embedding":[-1.25,0e0]}]}
     });
     var client = try Client.init(testing.allocator, testing.io, .{ .api_key = "k", .transport = mock.transport() });
     defer client.deinit();

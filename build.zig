@@ -35,4 +35,6 @@ pub fn build(b: *std.Build) void {
         const run_step = b.step("run-" ++ name, "Run the " ++ name ++ " example");
         run_step.dependOn(&run.step);
     }
+    // Compile the examples as part of `zig build test` so they cannot rot.
+    test_step.dependOn(examples_step);
 }

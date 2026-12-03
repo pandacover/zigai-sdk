@@ -33,6 +33,12 @@ pub const Error = error{
     InvalidResponse,
     /// No API key was given and `OPENAI_API_KEY` was not set.
     MissingApiKey,
+    /// The base URL could not be used (bad syntax, scheme or host).
+    InvalidUrl,
+    /// The system CA certificates could not be loaded for HTTPS.
+    CertificateBundleLoadFailure,
+    /// An id passed as a path segment was empty, "." or "..".
+    InvalidPathSegment,
 };
 
 /// Maps an HTTP status code to the matching error, like `APIError.generate`.

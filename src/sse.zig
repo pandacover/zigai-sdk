@@ -6,6 +6,9 @@ const Io = std.Io;
 const transport = @import("transport.zig");
 const errors = @import("errors.zig");
 
+/// Longest SSE line we accept before failing with `error.InvalidResponse`.
+pub const max_line_len = 16 * 1024 * 1024;
+
 pub const Event = struct {
     /// Value of the `event:` field, if any.
     event: ?[]const u8,
@@ -42,7 +45,12 @@ pub const Decoder = struct {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
 
         if (line.len == 0) {
-            if (!self.has_event and self.data_lines == 0) return null;
+            if (self.data_lines == 0) {
+                // Per the SSE spec, a block without data is not dispatched.
+                self.event.clearRetainingCapacity();
+                self.has_event = false;
+                return null;
+            }
             std.mem.swap(std.ArrayList(u8), &self.out_event, &self.event);
             std.mem.swap(std.ArrayList(u8), &self.out_data, &self.data);
             const ev: Event = .{
@@ -95,7 +103,9 @@ pub fn Stream(comptime T: type) type {
         gpa: Allocator,
         response: *transport.Response,
         decoder: Decoder,
-        line: Io.Writer.Allocating,
+        line: std.ArrayList(u8) = .empty,
+        /// The previous line ended in '\r'; skip a following '\n'.
+        pending_cr: bool = false,
         done: bool = false,
         eof: bool = false,
         error_info: ?*errors.ErrorInfo = null,
@@ -105,7 +115,6 @@ pub fn Stream(comptime T: type) type {
                 .gpa = gpa,
                 .response = response,
                 .decoder = .init(gpa),
-                .line = .init(gpa),
                 .error_info = error_info,
             };
         }
@@ -113,7 +122,7 @@ pub fn Stream(comptime T: type) type {
         /// Closes the underlying response. Safe to call before the end.
         pub fn deinit(self: *Self) void {
             self.decoder.deinit();
-            self.line.deinit();
+            self.line.deinit(self.gpa);
             self.response.close();
         }
 
@@ -134,54 +143,92 @@ pub fn Stream(comptime T: type) type {
         }
 
         fn parse(self: *Self, ev: Event) !std.json.Parsed(T) {
-            var value = std.json.parseFromSlice(std.json.Value, self.gpa, ev.data, .{}) catch
-                return error.InvalidResponse;
-            defer value.deinit();
+            // One arena owned by the result. The JSON is tokenized once into
+            // a Value tree, which is checked for errors and then converted to
+            // `T`. Any `std.json.Value` fields in `T` point into this arena.
+            const arena = try self.gpa.create(std.heap.ArenaAllocator);
+            arena.* = .init(self.gpa);
+            errdefer {
+                arena.deinit();
+                self.gpa.destroy(arena);
+            }
+            const a = arena.allocator();
+
+            const value = std.json.parseFromSliceLeaky(std.json.Value, a, ev.data, .{
+                .allocate = .alloc_always,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
 
             const is_error_event = if (ev.event) |name| std.mem.eql(u8, name, "error") else false;
-            const has_error_field = value.value == .object and value.value.object.contains("error") and
-                value.value.object.get("error").? != .null;
+            const error_field: ?std.json.Value = if (value == .object) value.object.get("error") else null;
+            const has_error_field = error_field != null and error_field.? != .null;
             if (is_error_event or has_error_field) {
                 self.done = true;
                 if (self.error_info) |info| {
-                    const body = if (has_error_field) ev.data else blk: {
-                        // Wrap a bare `{"message": ...}` so ErrorInfo can read it.
-                        break :blk try std.fmt.allocPrint(self.gpa, "{{\"error\":{s}}}", .{ev.data});
-                    };
-                    defer if (!has_error_field) self.gpa.free(body);
+                    // ErrorInfo reads `{"error": {...}}`; wrap a bare error event.
+                    const body = if (has_error_field) ev.data else try std.fmt.allocPrint(a, "{{\"error\":{s}}}", .{ev.data});
                     try info.set(self.gpa, null, body, self.response.header("x-request-id"));
                 }
                 return error.StreamError;
             }
 
-            return std.json.parseFromValue(T, self.gpa, value.value, .{
+            const out = std.json.parseFromValueLeaky(T, a, value, .{
                 .ignore_unknown_fields = true,
-                .allocate = .alloc_always,
-            }) catch error.InvalidResponse;
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
+            return .{ .arena = arena, .value = out };
         }
 
         fn nextEvent(self: *Self) !?Event {
             while (!self.eof) {
-                self.line.clearRetainingCapacity();
-                const reader = self.response.body;
-                const got_line = blk: {
-                    _ = reader.streamDelimiter(&self.line.writer, '\n') catch |err| switch (err) {
-                        error.EndOfStream => break :blk false,
-                        error.ReadFailed, error.WriteFailed => return error.ApiConnection,
-                    };
-                    reader.toss(1);
-                    break :blk true;
-                };
-                if (!got_line) {
+                const line = (try self.readLine()) orelse {
                     self.eof = true;
-                    if (self.line.written().len > 0) {
-                        if (try self.decoder.decode(self.line.written())) |ev| return ev;
-                    }
                     return try self.decoder.flush();
-                }
-                if (try self.decoder.decode(self.line.written())) |ev| return ev;
+                };
+                if (try self.decoder.decode(line)) |ev| return ev;
             }
             return null;
+        }
+
+        /// Reads one line ended by CR, LF or CRLF. Returns null at end of
+        /// stream when nothing is left.
+        fn readLine(self: *Self) !?[]const u8 {
+            self.line.clearRetainingCapacity();
+            const r = self.response.body;
+            while (true) {
+                const buf = r.buffered();
+                if (buf.len == 0) {
+                    r.fillMore() catch |err| switch (err) {
+                        error.EndOfStream => return if (self.line.items.len > 0) self.line.items else null,
+                        error.ReadFailed => return error.ApiConnection,
+                    };
+                    continue;
+                }
+                if (self.pending_cr) {
+                    self.pending_cr = false;
+                    if (buf[0] == '\n') {
+                        r.toss(1);
+                        continue;
+                    }
+                }
+                if (std.mem.findAny(u8, buf, "\r\n")) |i| {
+                    try self.appendLine(buf[0..i]);
+                    self.pending_cr = buf[i] == '\r';
+                    r.toss(i + 1);
+                    return self.line.items;
+                }
+                try self.appendLine(buf);
+                r.toss(buf.len);
+            }
+        }
+
+        fn appendLine(self: *Self, bytes: []const u8) !void {
+            if (self.line.items.len + bytes.len > max_line_len) return error.InvalidResponse;
+            try self.line.appendSlice(self.gpa, bytes);
         }
     };
 }
@@ -257,4 +304,74 @@ test "Stream surfaces error events" {
     try testing.expectError(error.StreamError, stream.next());
     try testing.expectEqualStrings("boom", info.message.?);
     try testing.expectEqualStrings("server_error", info.code.?);
+}
+
+test "Stream keeps std.json.Value fields alive" {
+    var mock: transport.MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "data: {\"n\":1,\"details\":{\"tokens\":[1,2],\"name\":\"abc\"}}\n\ndata: {\"n\":2,\"details\":null}\n\n" });
+    const res = try mock.transport().send(.{ .method = .GET, .url = "http://x", .headers = &.{} });
+    var stream: Stream(struct { n: u32, details: ?std.json.Value = null }) = .init(testing.allocator, res, null);
+    defer stream.deinit();
+    const first = (try stream.next()).?;
+    defer first.deinit();
+    // Reading the next event reuses decoder buffers; `first` must stay valid.
+    const second = (try stream.next()).?;
+    defer second.deinit();
+    const details = first.value.details.?.object;
+    try testing.expectEqualStrings("abc", details.get("name").?.string);
+    try testing.expectEqual(@as(i64, 2), details.get("tokens").?.array.items[1].integer);
+}
+
+test "Stream accepts CR, LF and CRLF line endings" {
+    var mock: transport.MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "data: {\"n\":1}\r\rdata: {\"n\":2}\r\n\r\ndata: {\"n\":3}\n\n" });
+    const res = try mock.transport().send(.{ .method = .GET, .url = "http://x", .headers = &.{} });
+    var stream: Stream(struct { n: u32 }) = .init(testing.allocator, res, null);
+    defer stream.deinit();
+    var seen: std.ArrayList(u32) = .empty;
+    defer seen.deinit(testing.allocator);
+    while (try stream.next()) |ev| {
+        defer ev.deinit();
+        try seen.append(testing.allocator, ev.value.n);
+    }
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, seen.items);
+}
+
+test "Stream skips event-only blocks" {
+    var mock: transport.MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "event: ping\n\ndata: {\"n\":5}\n\n" });
+    const res = try mock.transport().send(.{ .method = .GET, .url = "http://x", .headers = &.{} });
+    var stream: Stream(struct { n: u32 }) = .init(testing.allocator, res, null);
+    defer stream.deinit();
+    const ev = (try stream.next()).?;
+    defer ev.deinit();
+    try testing.expectEqual(@as(u32, 5), ev.value.n);
+    try testing.expect((try stream.next()) == null);
+}
+
+fn streamAllocFailures(gpa: Allocator) !void {
+    var mock: transport.MockTransport = .init(gpa);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "data: {\"n\":1,\"d\":{\"x\":[1]}}\n\nevent: error\ndata: {\"message\":\"boom\"}\n\n" });
+    const res = try mock.transport().send(.{ .method = .GET, .url = "http://x", .headers = &.{} });
+    var info: errors.ErrorInfo = .{};
+    defer info.deinit();
+    var stream: Stream(struct { n: u32, d: ?std.json.Value = null }) = .init(gpa, res, &info);
+    defer stream.deinit();
+    const ev = (try stream.next()).?;
+    ev.deinit();
+    if (stream.next()) |maybe| {
+        if (maybe) |p| p.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.StreamError => return,
+        else => |e| return e,
+    }
+}
+
+test "Stream does not leak on allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, streamAllocFailures, .{});
 }
