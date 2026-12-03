@@ -64,10 +64,10 @@ pub const Speech = struct {
     client: *Client,
 
     /// Generates audio and returns the bytes. Caller owns the result.
-    pub fn create(self: Speech, params: SpeechParams, opts: Client.RequestOptions) Client.Error![]u8 {
+    pub fn create(self: Speech, params: SpeechParams, opts: Client.RequestOptions) util.DownloadError![]u8 {
         const res = try self.createResponse(params, opts);
         defer res.close();
-        return util.readBody(self.client, res);
+        return util.readDownload(self.client, res, util.default_max_download);
     }
 
     /// Like `create`, but returns the raw response so audio can be read as
@@ -116,12 +116,14 @@ pub const TranscriptionParams = struct {
     timestamp_granularities: ?[]const enum { word, segment } = null,
 };
 
+/// Translations do not support diarized_json.
+pub const TranslationResponseFormat = enum { json, text, srt, verbose_json, vtt };
+
 pub const TranslationParams = struct {
     file: File,
     model: []const u8,
     prompt: ?[]const u8 = null,
-    /// json, text, srt, verbose_json or vtt.
-    response_format: ?ResponseFormat = null,
+    response_format: ?TranslationResponseFormat = null,
     temperature: ?f32 = null,
 };
 
@@ -150,6 +152,10 @@ pub const Segment = struct {
     tokens: ?[]const i64 = null,
 };
 
+pub const Language = struct {
+    code: []const u8,
+};
+
 pub const Word = struct {
     word: []const u8,
     start: f64 = 0,
@@ -174,7 +180,7 @@ pub const TranscriptionUsage = struct {
 pub const Transcription = struct {
     text: []const u8,
     language: ?[]const u8 = null,
-    languages: ?[]const struct { code: []const u8 } = null,
+    languages: ?[]const Language = null,
     duration: ?f64 = null,
     task: ?[]const u8 = null,
     segments: ?[]const Segment = null,
@@ -198,7 +204,7 @@ pub const TranscriptionStreamEvent = struct {
     text: ?[]const u8 = null,
     segment_id: ?[]const u8 = null,
     logprobs: ?[]const Logprob = null,
-    languages: ?[]const struct { code: []const u8 } = null,
+    languages: ?[]const Language = null,
     usage: ?TranscriptionUsage = null,
     // transcript.text.segment fields.
     id: ?[]const u8 = null,
@@ -345,6 +351,10 @@ pub const VoiceConsentCreateParams = struct {
     recording: File,
 };
 
+pub const VoiceConsentUpdateParams = struct {
+    name: []const u8,
+};
+
 pub const VoiceConsentListParams = struct {
     after: ?[]const u8 = null,
     limit: ?u32 = null,
@@ -365,7 +375,7 @@ pub const VoiceConsents = struct {
     }
 
     /// Renames a consent recording.
-    pub fn update(self: VoiceConsents, id: []const u8, params: struct { name: []const u8 }, opts: Client.RequestOptions) Client.Error!std.json.Parsed(VoiceConsent) {
+    pub fn update(self: VoiceConsents, id: []const u8, params: VoiceConsentUpdateParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(VoiceConsent) {
         const path = try util.idPath(self.client.gpa, "/audio/voice_consents", id, "");
         defer self.client.gpa.free(path);
         return self.client.post(VoiceConsent, path, params, opts);

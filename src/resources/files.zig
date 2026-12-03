@@ -96,12 +96,13 @@ pub const Files = struct {
         return self.client.request(FileDeleted, .DELETE, path, null, opts);
     }
 
-    /// Downloads a file's contents. Caller owns the result. For large
-    /// files use `contentResponse` and read the body incrementally.
-    pub fn content(self: Files, id: []const u8, opts: Client.RequestOptions) Client.Error![]u8 {
+    /// Downloads a file's contents, up to `util.default_max_download`
+    /// bytes. Caller owns the result. For large files use
+    /// `contentResponse` and read the body incrementally.
+    pub fn content(self: Files, id: []const u8, opts: Client.RequestOptions) util.DownloadError![]u8 {
         const res = try self.contentResponse(id, opts);
         defer res.close();
-        return util.readBody(self.client, res);
+        return util.readDownload(self.client, res, util.default_max_download);
     }
 
     /// Like `content`, but returns the raw response. Caller must `close` it.
@@ -262,4 +263,15 @@ fn createAllocFailures(gpa: std.mem.Allocator) !void {
 
 test "files create and content do not leak on allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, createAllocFailures, .{});
+}
+
+test "files content reports ResponseTooLarge past the limit" {
+    var mock: MockTransport = .init(testing.allocator);
+    defer mock.deinit();
+    try mock.reply(.{ .body = "0123456789" });
+    var client = try testClient(&mock);
+    defer client.deinit();
+    const res = try (Files{ .client = &client }).contentResponse("file-abc", .{});
+    defer res.close();
+    try testing.expectError(error.ResponseTooLarge, util.readDownload(&client, res, 4));
 }

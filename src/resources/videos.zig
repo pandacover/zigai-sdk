@@ -76,10 +76,11 @@ pub const ListParams = struct {
     order: ?Order = null,
 };
 
-/// A source video: an upload, or the id of an existing video.
+/// A source video: an upload, or a reference to an existing video
+/// (sent as the form field `video[id]`).
 pub const VideoInput = union(enum) {
     file: File,
-    id: []const u8,
+    reference: struct { id: []const u8 },
 };
 
 pub const EditParams = struct {
@@ -91,6 +92,10 @@ pub const ExtendParams = struct {
     prompt: []const u8,
     seconds: VideoSeconds,
     video: VideoInput,
+};
+
+pub const RemixParams = struct {
+    prompt: []const u8,
 };
 
 pub const CreateCharacterParams = struct {
@@ -139,12 +144,13 @@ pub const Videos = struct {
         return self.client.request(Character, .GET, path, null, opts);
     }
 
-    /// Downloads the video (or a thumbnail or spritesheet). Caller owns the
-    /// result. For large videos use `downloadContentResponse`.
-    pub fn downloadContent(self: Videos, id: []const u8, variant: ?Variant, opts: Client.RequestOptions) Client.Error![]u8 {
+    /// Downloads the video (or a thumbnail or spritesheet), up to
+    /// `util.default_max_download` bytes. Caller owns the result. For large
+    /// videos use `downloadContentResponse`.
+    pub fn downloadContent(self: Videos, id: []const u8, variant: ?Variant, opts: Client.RequestOptions) util.DownloadError![]u8 {
         const res = try self.downloadContentResponse(id, variant, opts);
         defer res.close();
-        return util.readBody(self.client, res);
+        return util.readDownload(self.client, res, util.default_max_download);
     }
 
     /// Like `downloadContent`, but returns the raw response so the body can
@@ -158,24 +164,18 @@ pub const Videos = struct {
         return util.sendAccept(self.client, .GET, path, null, "application/binary", opts);
     }
 
-    /// Edits a video. An uploaded video is sent as multipart, an id as JSON.
+    /// Edits a video (multipart/form-data, like openai-node).
     pub fn edit(self: Videos, params: EditParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Video) {
-        return switch (params.video) {
-            .file => |f| util.postMultipart(self.client, Video, "/videos/edits", .{ .prompt = params.prompt, .video = f }, opts),
-            .id => |id| self.client.post(Video, "/videos/edits", .{ .prompt = params.prompt, .video = .{ .id = id } }, opts),
-        };
+        return util.postMultipart(self.client, Video, "/videos/edits", params, opts);
     }
 
-    /// Extends a video by `seconds`.
+    /// Extends a video by `seconds` (multipart/form-data, like openai-node).
     pub fn extend(self: Videos, params: ExtendParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Video) {
-        return switch (params.video) {
-            .file => |f| util.postMultipart(self.client, Video, "/videos/extensions", .{ .prompt = params.prompt, .seconds = params.seconds, .video = f }, opts),
-            .id => |id| self.client.post(Video, "/videos/extensions", .{ .prompt = params.prompt, .seconds = params.seconds, .video = .{ .id = id } }, opts),
-        };
+        return util.postMultipart(self.client, Video, "/videos/extensions", params, opts);
     }
 
     /// Creates a new video from an existing one with a new prompt.
-    pub fn remix(self: Videos, id: []const u8, params: struct { prompt: []const u8 }, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Video) {
+    pub fn remix(self: Videos, id: []const u8, params: RemixParams, opts: Client.RequestOptions) Client.Error!std.json.Parsed(Video) {
         const path = try util.idPath(self.client.gpa, "/videos", id, "/remix");
         defer self.client.gpa.free(path);
         return self.client.post(Video, path, params, opts);
@@ -258,11 +258,11 @@ test "videos content, characters, edit, extend, remix" {
     defer g.deinit();
     try testing.expectEqualStrings("Rex", g.value.name.?);
 
-    const e1 = try videos.edit(.{ .prompt = "blue", .video = .{ .id = "video_1" } }, .{});
+    const e1 = try videos.edit(.{ .prompt = "blue", .video = .{ .reference = .{ .id = "video_1" } } }, .{});
     defer e1.deinit();
     const e2 = try videos.edit(.{ .prompt = "blue", .video = .{ .file = .{ .filename = "v.mp4", .data = "MP4" } } }, .{});
     defer e2.deinit();
-    const x = try videos.extend(.{ .prompt = "more", .seconds = .@"8", .video = .{ .id = "video_1" } }, .{});
+    const x = try videos.extend(.{ .prompt = "more", .seconds = .@"8", .video = .{ .reference = .{ .id = "video_1" } } }, .{});
     defer x.deinit();
     const rm = try videos.remix("video_1", .{ .prompt = "night" }, .{});
     defer rm.deinit();
@@ -272,11 +272,13 @@ test "videos content, characters, edit, extend, remix" {
     try testing.expectEqualStrings("application/binary", r[0].header("Accept").?);
     try testing.expect(std.mem.find(u8, r[1].body.?, "name=\"video\"; filename=\"rex.mp4\"\r\nContent-Type: video/mp4") != null);
     try testing.expectEqualStrings("https://api.openai.com/v1/videos/characters/char_1", r[2].url);
-    try testing.expectEqualStrings("{\"prompt\":\"blue\",\"video\":{\"id\":\"video_1\"}}", r[3].body.?);
-    try testing.expectEqualStrings("application/json", r[3].header("Content-Type").?);
-    try testing.expect(std.mem.startsWith(u8, r[4].header("Content-Type").?, "multipart/form-data"));
+    try testing.expect(std.mem.startsWith(u8, r[3].header("Content-Type").?, "multipart/form-data"));
+    try testing.expect(std.mem.find(u8, r[3].body.?, "name=\"prompt\"\r\n\r\nblue\r\n") != null);
+    try testing.expect(std.mem.find(u8, r[3].body.?, "name=\"video[id]\"\r\n\r\nvideo_1\r\n") != null);
+    try testing.expect(std.mem.find(u8, r[4].body.?, "name=\"video\"; filename=\"v.mp4\"") != null);
     try testing.expectEqualStrings("https://api.openai.com/v1/videos/extensions", r[5].url);
-    try testing.expectEqualStrings("{\"prompt\":\"more\",\"seconds\":\"8\",\"video\":{\"id\":\"video_1\"}}", r[5].body.?);
+    try testing.expect(std.mem.find(u8, r[5].body.?, "name=\"seconds\"\r\n\r\n8\r\n") != null);
+    try testing.expect(std.mem.find(u8, r[5].body.?, "name=\"video[id]\"\r\n\r\nvideo_1\r\n") != null);
     try testing.expectEqualStrings("https://api.openai.com/v1/videos/video_1/remix", r[6].url);
     try testing.expectEqualStrings("{\"prompt\":\"night\"}", r[6].body.?);
 }

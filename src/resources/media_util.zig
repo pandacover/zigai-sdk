@@ -67,7 +67,7 @@ fn appendQuery(gpa: Allocator, out: *std.ArrayList(u8), first: *bool, comptime k
             try appendPair(gpa, out, first, key, value);
         },
         else => {
-            var buf: [64]u8 = undefined;
+            var buf: [scalar_buf_len]u8 = undefined;
             try appendPair(gpa, out, first, key, scalarText(&buf, value));
         },
     }
@@ -91,8 +91,11 @@ fn percentEncode(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocat
     }
 }
 
+/// Fits any f64 printed with `{d}` (up to about 330 chars) and any int.
+const scalar_buf_len = 512;
+
 /// Formats a bool, int, float or enum as text. Strings pass through.
-fn scalarText(buf: *[64]u8, value: anytype) []const u8 {
+fn scalarText(buf: *[scalar_buf_len]u8, value: anytype) []const u8 {
     const V = @TypeOf(value);
     return switch (@typeInfo(V)) {
         .bool => if (value) "true" else "false",
@@ -121,67 +124,113 @@ pub const Form = struct {
 /// `File` fields become file parts, scalars become text fields, slices
 /// repeat as `key[]`, nested structs become `key[field]`, null fields are
 /// skipped and tagged unions encode their active value under the same key.
+///
+/// The exact size is computed first, so the body is allocated once and
+/// each file is copied once.
 pub fn encodeForm(gpa: Allocator, boundary: []const u8, params: anytype) Allocator.Error!Form {
+    var counter: Sink = .{ .gpa = gpa, .out = null };
+    try writeForm(&counter, boundary, params);
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try appendFields(gpa, &out, boundary, "", params);
-    try out.print(gpa, "--{s}--\r\n", .{boundary});
+    try out.ensureTotalCapacityPrecise(gpa, counter.len);
+    var sink: Sink = .{ .gpa = gpa, .out = &out };
+    try writeForm(&sink, boundary, params);
+    std.debug.assert(out.items.len == counter.len);
+
     const content_type = try std.fmt.allocPrint(gpa, "multipart/form-data; boundary={s}", .{boundary});
     errdefer gpa.free(content_type);
     return .{ .body = try out.toOwnedSlice(gpa), .content_type = content_type };
 }
 
-fn appendFields(gpa: Allocator, out: *std.ArrayList(u8), boundary: []const u8, comptime prefix: []const u8, params: anytype) Allocator.Error!void {
+/// Writes to a list, or only counts bytes when `out` is null.
+const Sink = struct {
+    gpa: Allocator,
+    out: ?*std.ArrayList(u8),
+    len: usize = 0,
+
+    fn write(self: *Sink, bytes: []const u8) Allocator.Error!void {
+        self.len += bytes.len;
+        if (self.out) |o| try o.appendSlice(self.gpa, bytes);
+    }
+
+    fn print(self: *Sink, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        if (self.out) |o| {
+            const before = o.items.len;
+            try o.print(self.gpa, fmt, args);
+            self.len += o.items.len - before;
+        } else {
+            self.len += std.fmt.count(fmt, args);
+        }
+    }
+};
+
+fn writeForm(sink: *Sink, boundary: []const u8, params: anytype) Allocator.Error!void {
+    try appendFields(sink, boundary, "", params);
+    try sink.print("--{s}--\r\n", .{boundary});
+}
+
+fn appendFields(sink: *Sink, boundary: []const u8, comptime prefix: []const u8, params: anytype) Allocator.Error!void {
     inline for (comptime std.meta.fieldNames(@TypeOf(params))) |name| {
         const key = if (prefix.len == 0) name else prefix ++ "[" ++ name ++ "]";
-        try appendForm(gpa, out, boundary, key, @field(params, name));
+        try appendForm(sink, boundary, key, @field(params, name));
     }
 }
 
-fn appendForm(gpa: Allocator, out: *std.ArrayList(u8), boundary: []const u8, comptime key: []const u8, value: anytype) Allocator.Error!void {
+fn appendForm(sink: *Sink, boundary: []const u8, comptime key: []const u8, value: anytype) Allocator.Error!void {
     const V = @TypeOf(value);
     if (V == File) {
-        try out.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"; filename=\"", .{ boundary, key });
-        try appendQuoted(gpa, out, value.filename);
-        try out.print(gpa, "\"\r\nContent-Type: {s}\r\n\r\n", .{value.content_type orelse "application/octet-stream"});
-        try out.appendSlice(gpa, value.data);
-        try out.appendSlice(gpa, "\r\n");
+        try sink.print("--{s}\r\nContent-Disposition: form-data; name=\"{s}\"; filename=\"", .{ boundary, key });
+        try appendEscaped(sink, value.filename);
+        try sink.write("\"\r\nContent-Type: ");
+        try appendEscaped(sink, value.content_type orelse "application/octet-stream");
+        try sink.write("\r\n\r\n");
+        try sink.write(value.data);
+        try sink.write("\r\n");
         return;
     }
     switch (@typeInfo(V)) {
-        .optional => if (value) |v| try appendForm(gpa, out, boundary, key, v),
-        .@"struct" => try appendFields(gpa, out, boundary, key, value),
+        .optional => if (value) |v| try appendForm(sink, boundary, key, v),
+        .@"struct" => try appendFields(sink, boundary, key, value),
         .@"union" => switch (value) {
             // A tag with no payload, like `.auto`, is sent as its name.
             inline else => |v, tag| if (@TypeOf(v) == void)
-                try appendText(gpa, out, boundary, key, @tagName(tag))
+                try appendText(sink, boundary, key, @tagName(tag))
             else
-                try appendForm(gpa, out, boundary, key, v),
+                try appendForm(sink, boundary, key, v),
         },
         .pointer => |p| if (p.size == .slice and p.child != u8) {
-            for (value) |item| try appendForm(gpa, out, boundary, key ++ "[]", item);
+            for (value) |item| try appendForm(sink, boundary, key ++ "[]", item);
         } else {
-            try appendText(gpa, out, boundary, key, value);
+            try appendText(sink, boundary, key, value);
         },
         else => {
-            var buf: [64]u8 = undefined;
-            try appendText(gpa, out, boundary, key, scalarText(&buf, value));
+            var buf: [scalar_buf_len]u8 = undefined;
+            try appendText(sink, boundary, key, scalarText(&buf, value));
         },
     }
 }
 
-fn appendText(gpa: Allocator, out: *std.ArrayList(u8), boundary: []const u8, key: []const u8, text: []const u8) Allocator.Error!void {
-    try out.print(gpa, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"\r\n\r\n{s}\r\n", .{ boundary, key, text });
+fn appendText(sink: *Sink, boundary: []const u8, key: []const u8, text: []const u8) Allocator.Error!void {
+    try sink.print("--{s}\r\nContent-Disposition: form-data; name=\"{s}\"\r\n\r\n{s}\r\n", .{ boundary, key, text });
 }
 
-/// Escapes a filename for a quoted header value, like browsers do.
-fn appendQuoted(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
-    for (s) |c| switch (c) {
-        '"' => try out.appendSlice(gpa, "%22"),
-        '\r' => try out.appendSlice(gpa, "%0D"),
-        '\n' => try out.appendSlice(gpa, "%0A"),
-        else => try out.append(gpa, c),
-    };
+/// Escapes '"', CR and LF in a part header value, like browsers do, so a
+/// filename or content type cannot break out of its header line.
+fn appendEscaped(sink: *Sink, s: []const u8) Allocator.Error!void {
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        const rep: []const u8 = switch (c) {
+            '"' => "%22",
+            '\r' => "%0D",
+            '\n' => "%0A",
+            else => continue,
+        };
+        try sink.write(s[start..i]);
+        try sink.write(rep);
+        start = i + 1;
+    }
+    try sink.write(s[start..]);
 }
 
 /// Makes a random boundary like "zigai-form-0123456789abcdef0123456789abcdef".
@@ -236,11 +285,32 @@ pub fn parseBody(client: *Client, comptime T: type, res: *transport.Response) Cl
     };
 }
 
-/// Reads a whole response body, up to `Client.max_body_len`. Caller owns it.
+/// Reads a whole JSON response body, up to `Client.max_body_len`.
+/// Caller owns it.
 pub fn readBody(client: *Client, res: *transport.Response) Client.Error![]u8 {
     return res.readAll(client.gpa, Client.max_body_len) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.InvalidResponse,
+        error.ReadFailed => error.ApiConnection,
+    };
+}
+
+/// Errors from helpers that return a whole binary download.
+pub const DownloadError = Client.Error || error{
+    /// The body is larger than the `max_bytes` limit. Raise the limit, or
+    /// use the `*Response` variant and read the body as it arrives.
+    ResponseTooLarge,
+};
+
+/// Default `max_bytes` for binary downloads: 1 GiB, above the 512 MB file
+/// size limit.
+pub const default_max_download = 1024 * 1024 * 1024;
+
+/// Reads a whole binary body, up to `max_bytes`. Caller owns it.
+pub fn readDownload(client: *Client, res: *transport.Response, max_bytes: usize) DownloadError![]u8 {
+    return res.readAll(client.gpa, max_bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.ResponseTooLarge,
         error.ReadFailed => error.ApiConnection,
     };
 }
@@ -319,6 +389,19 @@ test encodeForm {
         "--B\r\nContent-Disposition: form-data; name=\"ref\"\r\n\r\nv_1\r\n" ++
         "--B\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\nauto\r\n" ++
         "--B--\r\n", form.body);
+}
+
+test "encodeForm escapes content type and prints large floats" {
+    const form = try encodeForm(testing.allocator, "B", .{
+        .f = File{ .filename = "a", .data = "x", .content_type = "text/plain\r\nX-Evil: 1" },
+        .big = @as(f64, 1e300),
+        .tiny = @as(f64, 5e-324),
+    });
+    defer form.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, form.body, "Content-Type: text/plain%0D%0AX-Evil: 1\r\n") != null);
+    try testing.expect(std.mem.find(u8, form.body, "\r\nX-Evil") == null);
+    try testing.expect(std.mem.find(u8, form.body, "name=\"big\"\r\n\r\n1000000000") != null);
+    try testing.expect(std.mem.find(u8, form.body, "name=\"tiny\"\r\n\r\n0.000") != null);
 }
 
 test idPath {
